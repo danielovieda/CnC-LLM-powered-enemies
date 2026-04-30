@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Last Game — AI Analysis</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lucide-static@0.460.0/font/lucide.min.css">
+<style>
+html, body {
+  background: linear-gradient(90deg, #0a0a0a 0%, #141414 50%, #0a0a0a 100%);
+  font-family: 'Segoe UI', Arial, sans-serif;
+  color: #ccc;
+  margin: 0;
+  padding: 0;
+  min-height: 190px;
+  width: 100%;
+}
+.banner {
+  height: 190px;
+  display: flex;
+  align-items: stretch;
+  padding: 12px 18px;
+  gap: 16px;
+  box-sizing: border-box;
+}
+.block {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 6px 12px;
+  border-left: 2px solid #333;
+}
+.block:first-child { border-left: none; padding-left: 0; }
+.label {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  color: #888;
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+.value {
+  font-size: 32px;
+  font-weight: 800;
+  line-height: 1.1;
+  color: #fff;
+}
+.value-sub { font-size: 14px; color: #999; font-weight: 500; margin-top: 3px; }
+.grade {
+  font-size: 96px;
+  font-weight: 900;
+  line-height: 1;
+  letter-spacing: -5px;
+  text-shadow: 0 0 24px rgba(255,68,68,0.5);
+}
+.grade-A { color: #45e645; text-shadow: 0 0 20px rgba(69,230,69,0.4); }
+.grade-B { color: #82d982; text-shadow: 0 0 20px rgba(130,217,130,0.4); }
+.grade-C { color: #e8c635; text-shadow: 0 0 20px rgba(232,198,53,0.4); }
+.grade-D { color: #e88a2a; text-shadow: 0 0 20px rgba(232,138,42,0.4); }
+.grade-F { color: #ff4444; text-shadow: 0 0 20px rgba(255,68,68,0.5); }
+.score-bar-bg {
+  width: 160px;
+  height: 8px;
+  background: #222;
+  border-radius: 4px;
+  margin-top: 8px;
+  overflow: hidden;
+}
+.score-bar-fill {
+  height: 100%;
+  border-radius: 4px;
+  transition: width 0.6s ease;
+}
+.findings {
+  font-size: 14px;
+  color: #bbb;
+  line-height: 1.5;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.findings li { margin-bottom: 3px; }
+.headline {
+  font-size: 17px;
+  font-weight: 800;
+  color: #fff;
+  margin-bottom: 6px;
+  letter-spacing: 0.3px;
+  line-height: 1.2;
+}
+.tag {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 3px;
+  margin-right: 4px;
+  margin-bottom: 3px;
+  letter-spacing: 0.5px;
+}
+.tag-ok   { background: #1a4a1a; color: #6f6; }
+.tag-warn { background: #5a3a1a; color: #fa3; }
+.tag-bad  { background: #5a1a1a; color: #f66; }
+.tag-neut { background: #333; color: #aaa; }
+.offline { color: #f44; padding: 40px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="banner" id="banner">
+  <div class="block" style="flex: 0 0 auto; min-width: 90px; align-items: center; justify-content: center;">
+    <div class="grade grade-F" id="grade">?</div>
+    <div class="score-bar-bg"><div class="score-bar-fill" id="scoreBar" style="background:#ff4444"></div></div>
+    <div class="value-sub" style="margin-top: 6px; font-size: 16px;"><span id="scoreNum" style="font-size:20px;font-weight:700">?</span>/10</div>
+  </div>
+
+  <div class="block" style="flex: 2 1 auto; min-width: 0;">
+    <div class="label">
+      Last Match Analysis
+      <span id="modelTag" style="margin-left:8px;font-size:11px;color:#4488ff;letter-spacing:0.5px"></span>
+    </div>
+    <div class="headline" id="headline">Loading...</div>
+    <ul class="findings" id="findings"></ul>
+  </div>
+
+  <div class="block" style="flex: 0 0 auto;">
+    <div class="label">Duration</div>
+    <div class="value"><span id="gameMin">?</span><span style="font-size:15px;color:#888"> min</span></div>
+    <div class="value-sub" id="realMin">in-game</div>
+  </div>
+
+  <div class="block" style="flex: 0 0 auto;">
+    <div class="label">Eliminations</div>
+    <div class="value"><span id="elimCount">?</span><span style="font-size:18px;color:#888"> / <span id="initCount">?</span></span></div>
+    <div class="value-sub" id="survivors">houses eliminated</div>
+  </div>
+
+  <div class="block" style="flex: 0 0 auto;">
+    <div class="label">Attack Rate</div>
+    <div class="value"><span id="attackPct">?</span><span style="font-size:15px;color:#888">%</span></div>
+    <div class="value-sub"><span id="attackCount">?</span> of <span id="totalDecisions">?</span> decisions</div>
+  </div>
+
+  <div class="block" style="flex: 0 0 auto;">
+    <div class="label">Cycles</div>
+    <div class="value" id="cyclesTotal">?</div>
+    <div class="value-sub"><span id="emptyPct">?</span>% empty / <span id="fallbackPct">?</span>% fallback</div>
+  </div>
+
+  <div class="block" style="flex: 1 1 auto; min-width: 150px; max-width: 280px;">
+    <div class="label">Signals</div>
+    <div id="signals" style="margin-top: 4px;"></div>
+  </div>
+</div>
+
+<script>
+function signalTag(name, count) {
+  let cls = 'tag-neut';
+  // green for activation signals, red for quality-issue signals
+  const activation = ['AUTO_AGGRO','SLEDGEHAMMER','BROADCAST','TACTICAL_ORDERS'];
+  const badSignals = ['HALLUCINATED','TARGET_REJECT'];
+  if (activation.includes(name)) {
+    cls = count > 0 ? 'tag-ok' : 'tag-neut';
+  } else if (badSignals.includes(name)) {
+    cls = count > 20 ? 'tag-bad' : count > 0 ? 'tag-warn' : 'tag-ok';
+  }
+  return `<span class="tag ${cls}">${name} ${count}</span>`;
+}
+
+async function load() {
+  try {
+    const r = await fetch('last_game_analysis.json?t=' + Date.now());
+    if (!r.ok) throw 0;
+    const d = await r.json();
+
+    const gradeEl = document.getElementById('grade');
+    gradeEl.textContent = d.grade || '?';
+    gradeEl.className = 'grade grade-' + (d.grade || 'F');
+
+    document.getElementById('scoreNum').textContent = d.score;
+    document.getElementById('scoreBar').style.width = (d.score * 10) + '%';
+    const scoreColor = d.score >= 7 ? '#45e645' :
+                       d.score >= 5 ? '#e8c635' :
+                       d.score >= 3 ? '#e88a2a' : '#ff4444';
+    document.getElementById('scoreBar').style.background = scoreColor;
+
+    document.getElementById('headline').textContent = d.headline || '';
+
+    const modelTag = document.getElementById('modelTag');
+    if (d.model_current) {
+      modelTag.textContent = '\u00BB ' + d.model_current;
+      if (d.model_previous && d.model_previous !== d.model_current) {
+        modelTag.title = 'Previous: ' + d.model_previous;
+      }
+    } else {
+      modelTag.textContent = '';
+    }
+
+    const findings = d.findings || [];
+    document.getElementById('findings').innerHTML =
+      findings.slice(0, 3).map(f => `<li>&#8226; ${f}</li>`).join('');
+
+    document.getElementById('gameMin').textContent = d.game_duration_min;
+    document.getElementById('realMin').textContent =
+      d.real_duration_min_approx ? `~${d.real_duration_min_approx} min real time` : 'in-game time';
+
+    document.getElementById('elimCount').textContent = (d.eliminations || []).length;
+    document.getElementById('initCount').textContent = d.houses_initial;
+    document.getElementById('survivors').textContent =
+      `${d.houses_surviving} survivors`;
+
+    const dec = d.decisions || {};
+    document.getElementById('attackPct').textContent = dec.attack_rate_pct || 0;
+    document.getElementById('attackCount').textContent =
+      Math.round((dec.total || 0) * ((dec.attack_rate_pct || 0) / 100));
+    document.getElementById('totalDecisions').textContent = dec.total || 0;
+
+    const cy = d.cycles || {};
+    document.getElementById('cyclesTotal').textContent = cy.total || 0;
+    document.getElementById('emptyPct').textContent = cy.empty_pct || 0;
+    document.getElementById('fallbackPct').textContent = cy.fallback_parsed_pct || 0;
+
+    const sigs = d.signals || {};
+    document.getElementById('signals').innerHTML =
+      Object.entries(sigs)
+        .map(([k, v]) => signalTag(k, v))
+        .join('');
+
+  } catch(e) {
+    document.body.innerHTML =
+      '<div class="offline">No analysis data — check console. ' +
+      'URL tried: last_game_analysis.json &mdash; ' + String(e) + '</div>';
+    console.error('Load failed:', e);
+  }
+}
+
+load();
+setInterval(load, 10000);  // auto-refresh every 10s
+</script>
+</body>
+</html>

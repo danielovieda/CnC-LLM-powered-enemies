@@ -7,3 +7,22 @@
 [Dd]ebug/
 [Rr]elease/
 [Bb]in/
+
+# Runtime logs / training data
+*.log
+*.jsonl
+game_stats.json
+last_game_analysis.json
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
+
+# Claude local
+.claude/settings.local.json

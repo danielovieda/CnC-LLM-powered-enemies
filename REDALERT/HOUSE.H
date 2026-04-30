@@ -184,6 +184,51 @@ class HouseClass {
 		*/
 		unsigned IsBaseBuilding:1;
 
+		// Set once the AI starting-credits bonus has been applied for this
+		// house (see HouseClass::AI). Prevents the bump from re-firing.
+		unsigned IsAIBoostedCredits:1;
+
+		// Surrender latch. Once raised (by LLM SURRENDER strategy or
+		// auto-trigger), the house stops building/defending and sends
+		// every unit on MISSION_HUNT while Fire_Sale runs on structures.
+		// One-way flag — a surrendered house stays surrendered.
+		unsigned IsSurrendered:1;
+
+		// Round-robin counter into the per-faction unit-build wheel so the
+		// AI fields a MIX of unit types instead of mass-Mammoth or mass-
+		// Medium. Advances by 1 each AI_Unit call. Wraps via modulo of the
+		// faction's wheel length. See AI_Unit's pattern table.
+		unsigned char AIUnitWheelStep;
+
+		// SECRET_AGENT protocol state. AI builds a Tanya, loads her into
+		// a cloaked Phase Transport, drives to the enemy CY, unloads, and
+		// has Tanya attack the CY directly. Allied-only mission. State
+		// machine runs in HouseClass::AI on a slow timer.
+		enum {
+			SECRET_AGENT_NONE       = 0,
+			SECRET_AGENT_BUILDING   = 1,  // queueing Tanya / Phase Transport
+			SECRET_AGENT_LOADING    = 2,  // Tanya entering transport
+			SECRET_AGENT_TRANSITING = 3,  // transport en route to enemy CY
+			SECRET_AGENT_UNLOADING  = 4,  // unloading Tanya near CY
+			SECRET_AGENT_ATTACKING  = 5,  // Tanya attacking CY
+			SECRET_AGENT_COOLDOWN   = 6,  // post-mission wait
+		};
+		unsigned char AISecretAgentPhase;
+		unsigned long AISecretAgentLastFrame;  // timer for cooldown / state stalls
+
+		// Frame at which this AI house gets its next +5000 credit gift.
+		// Drip income that keeps AI economies healthy in long matches
+		// where harvesters are getting harassed. AI-only.
+		unsigned long AINextCreditGiftFrame;
+
+		// Multi-wave attack cadence: after each wave fires, count how
+		// many consecutive waves have been launched in this "cycle".
+		// While count < 3, the Attack timer is set SHORT (~30s) so
+		// follow-up waves arrive quickly — wave 1 softens, wave 2
+		// breaks through, wave 3 cleans up. After 3rd wave, long
+		// cooldown (~3 min) to rebuild army for the next cycle.
+		unsigned char AIWaveCountInCycle;
+
 		/*
 		**	If the house has been discovered, then this flag will be set
 		**	to true. However, the trigger even associated with discovery
@@ -605,8 +650,54 @@ class HouseClass {
 		**	attack.
 		*/
 		CDTimerClass<FrameTimerClass> Attack;
+		// Attack-prep protocol state: frame when my force dropped below 80%
+		// of the designated enemy's force; 0 = not currently stuck.
+		int PrepStuckFrame;
+
+		// Per-zone "attack pressure" counter. Incremented in
+		// AI_Reactive_Defense when an enemy is detected near a friendly
+		// building in that zone; decayed periodically. Used by
+		// Find_Build_Location to weight defense placement toward zones
+		// that have actually been attacked.
+		int ZoneAttackPressure[ZONE_COUNT];
 
 	public:
+		// Primary-factory rotation (ported from AI-Boost2). Each AI tick
+		// increments AICurrentSelected*, wrapping at AICurrentNrOf*. Only the
+		// Nth factory of the matching type is flagged AIThisIsPrimaryFactory
+		// and allowed to start production, so AI bases no longer fire every
+		// factory simultaneously.
+		int AICurrentSelectedWeap;
+		int AICurrentSelectedBarrack;
+		int AICurrentSelectedTent;
+		int AICurrentSelectedSubPen;
+		int AICurrentSelectedShipYard;
+		int AICurrentSelectedConstYard;
+		int AICurrentNrOfWEAPs;
+		int AICurrentNrOfBarracks;
+		int AICurrentNrOfTents;
+		int AICurrentNrOfSubPens;
+		int AICurrentNrOfShipYards;
+		int AICurrentNrOfConstYards;
+
+		// Harvester-hunt flag (AI-Boost2). Rolled at the start of each
+		// attack wave: when true, harvesters get top-tier target priority
+		// in Find_Juicy_Target so AI raiders go after the economy.
+		bool DoAntiHarvesterRun;
+
+		// Dynamic / strategy / naval-war state (AI-Boost2 #8/#9/#10).
+		// Refreshed by AI_Calc_Dynamics each AI tick.
+		int  AIBoostStrategyMode;      // One of AIStrategyType; picked once.
+		bool AIBoostStrategyChosen;    // Has the initial roll happened?
+		bool FFAgame;                  // No allies anywhere in the match.
+		bool AIDetectedNavalWar;       // Any house has naval production.
+		bool AIDetectedHumanGroundWar; // Human has enough ground presence.
+		int  CountFriendlyHouses;
+		int  CountEnemyHouses;
+		int  DynamicIQBoost;           // Signed delta added to IQ when ticking.
+		int  TotalIQBoost;             // Clamped boost actually applied.
+
+		void AI_Calc_Dynamics(void);
 		/*
 		**	This records the overriding enemy that the computer will try to
 		**	destroy. Typically, this is the last house to attack, but can be
@@ -669,6 +760,29 @@ class HouseClass {
 		ZoneType Which_Zone(ObjectClass const * object) const;
 		ZoneType Which_Zone(CELL cell) const;
 		CELL Find_Cell_In_Zone(TechnoClass const * techno, ZoneType zone) const;
+		void Super_Unstick(void);
+		void Harvester_Watchdog(void);
+		void Radar_Reveal_Cloaks(void);
+		void AI_Rebalance(void);
+		void AI_Attack_Prep(void);
+		void AI_Squad_Up(void);
+		void AI_Demo_Trucks(void);
+		void AI_Recovery(void);
+		void Try_Secret_Agent(void);
+		void Mechanic_Heal_Patrol(void);
+		void Recall_Scarce_Units(void);
+		void Enforce_Pursuit_Leash(void);
+		void Apply_Tactical_Orders(void);
+		void Execute_Staging(void);
+		bool Execute_Chrono_Raid(TARGET target);
+		bool Execute_Engineer_Raid(TARGET target);
+		void Snap_To_Nearby_HVT(void);
+		void Update_Stuck_Tracking(void);
+		int  Collect_Stuck_Units(CELL * out_cells, int * out_types, int max) const;
+		void Apply_Stuck_Actions(void);
+		void AI_Reactive_Defense(void);
+		void AI_Air_Strike(void);
+		TARGET Choose_Strategic_Target(void) const;
 		ProdFailType Begin_Production(RTTIType type, int id);
 		ProdFailType Suspend_Production(RTTIType type);
 		ProdFailType Abandon_Production(RTTIType type);
@@ -956,6 +1070,13 @@ class HouseClass {
 		*/
 		unsigned char SaveLoadPadding[256];
 
+		// Read-only accessors for external advisors (LLMADVISOR.CPP) that
+		// need per-type counts but live outside the class. Mirror the
+		// internal arrays without exposing them for write.
+		int LLM_BCount(StructType s) const   { return (int)BQuantity[s]; }
+		int LLM_UCount(UnitType u)   const   { return (int)UQuantity[u]; }
+		int LLM_Power(void)   const          { return Power;   }
+		int LLM_Drain(void)   const          { return Drain;   }
 };
 
 #endif

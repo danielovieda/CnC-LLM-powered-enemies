@@ -33,6 +33,8 @@
 #include <set>
 
 #include	"function.h"
+#include	"aiboost.h"
+#include	"llmadvisor.h"
 #include "externs.h"
 #include "DLLInterface.h"
 #include "Gadget.h"
@@ -821,6 +823,17 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Set_Multiplayer_Data(int scena
 		strncpy(who->Name, player_info.Name, MPLAYER_NAME_MAX);
 		who->Name[MPLAYER_NAME_MAX - 1] = 0;			// Make sure it's terminated
 		who->Player.House = (HousesType)player_info.House;
+
+		// AI players: randomize the faction so each skirmish has variety.
+		if (player_info.IsAI) {
+			static HousesType const _factions[] = {
+				HOUSE_USSR, HOUSE_UKRAINE,
+				HOUSE_GREECE, HOUSE_ENGLAND, HOUSE_GERMANY,
+				HOUSE_FRANCE, HOUSE_SPAIN, HOUSE_TURKEY
+			};
+			who->Player.House = _factions[Random_Pick(0, (int)(sizeof(_factions)/sizeof(_factions[0])) - 1)];
+		}
+
 		who->Player.Color = (PlayerColorType) player_info.ColorIndex;
 		Session.Players.Add (who);
 
@@ -1138,6 +1151,28 @@ void GlyphX_Assign_Houses(void)
 		**	There isn't a one-to-one correspondence.
 		*/
 		housep->Control.TechLevel = _build_tech[BuildLevel];
+
+		// AI-ONLY MODE — flip the player's own house to AI so the match
+		// runs hands-off, with GPS-style observer mini-map enabled so
+		// the spectator has full visibility. HouseClass::AI detects
+		// WasHuman on first tick and auto-unloads the MCV. Same takeover
+		// pattern as the disconnect handler at ~line 2077.
+		if (AIBoost.AIOnlyMode != 0 && housep == PlayerPtr) {
+			housep->WasHuman = true;
+			housep->IsHuman = false;
+			housep->IsPlayerControl = false;
+			housep->IsStarted = true;
+			housep->IsBaseBuilding = true;
+			housep->IsAlerted = true;
+			housep->IQ = Rule.MaxIQ;
+			// Observer mini-map (GPS reveal) so the spectator always
+			// has a radar view of the whole map, regardless of whether
+			// this house owns a Radar building or has power.
+			housep->IsGPSActive = true;
+			// Full map reveal for spectator — both legacy and Glyphx
+			// renderers gate shroud on Debug_Unshroud || IsMapped.
+			Debug_Unshroud = true;
+		}
 
 		housep->Assign_Handicap(Scen.Difficulty);
 
@@ -1764,10 +1799,19 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Advance_Instance(uint64 player
 	//Skip this block of code on first update of single-player games. This helps prevents trigger generated messages on the first update from being lost during loading screen or movie. - LLL
 	static bool FirstUpdate = GAME_TO_PLAY != GAME_GLYPHX_MULTIPLAYER;;
 	if (!FirstUpdate) {
-		HouseClass *old_player_ptr = PlayerPtr;
-		Logic.Clear_Recently_Created_Bits();
-		Logic.AI();
-		DLLExportClass::Logic_Switch_Player_Context(old_player_ptr);
+		// Game speed multiplier: run N logic ticks per Glyphx frame.
+		// Only active in AIOnlyMode so normal gameplay is unaffected.
+		int ticks = 1;
+		if (AIBoost.AIOnlyMode != 0 && AIBoost.GameSpeedMultiplier > 1) {
+			ticks = AIBoost.GameSpeedMultiplier;
+			if (ticks > 4) ticks = 4;  // safety cap
+		}
+		for (int tick = 0; tick < ticks; tick++) {
+			HouseClass *old_player_ptr = PlayerPtr;
+			Logic.Clear_Recently_Created_Bits();
+			Logic.AI();
+			DLLExportClass::Logic_Switch_Player_Context(old_player_ptr);
+		}
 	}
 	FirstUpdate = false;
 
@@ -1777,6 +1821,112 @@ extern "C" __declspec(dllexport) bool __cdecl CNC_Advance_Instance(uint64 player
 		TimeQuakeCenter = 0;
 	}
 #endif
+
+	// -----------------------------------------------------------------
+	// CAMERA DIRECTOR (spectator stream mode) — heatmap-driven.
+	//
+	// Queries the power-grid influence map for the sector with the most
+	// intense engagement (highest total_power × houses_present). Holds
+	// the camera on that scene for a minimum of 10 seconds. When a new
+	// hot sector emerges, moves the camera: if >20 cells away, jump
+	// instantly; otherwise ease-in smoothly over ~1 second.
+	// SHUTDOWN GUARD: once the match is resolving (PlayerWins/Loses/GameOver)
+	// the Units/Buildings arrays are being torn down and score presentation
+	// runs. Touching them here was crashing on the score screen.
+	if (AIBoost.AIOnlyMode != 0 && PlayerPtr != NULL && (unsigned long)Frame >= 4500 &&
+	    GameActive && !PlayerWins && !PlayerLoses) {
+		// 5-minute game-time delay before the director kicks in. Early
+		// game has no interesting power concentrations anyway (everyone
+		// deploying MCVs, building first refinery) and jumping around
+		// during setup looks sloppy on stream.
+		static COORDINATE s_cam_current     = 0;   // last pushed camera coord
+		static COORDINATE s_cam_target      = 0;   // where we're moving to
+		static DWORD s_scene_locked_ms      = 0;   // wallclock ms at scene start
+		static int  s_last_hot_score       = 0;
+		static bool s_initialized          = false;
+
+		// Dwell is measured in REAL milliseconds, not game frames. Frame
+		// counter advances 2× under GameSpeedMultiplier, so a frame-based
+		// dwell was only giving ~5 real seconds. Wallclock keeps it at
+		// a consistent 10 seconds regardless of game speed.
+		DWORD const DWELL_MS   = 10000;  // 10 real seconds
+		DWORD const FAST_SWITCH_MS = 4000; // if current scene drops hard, allow switch at 4s
+		int const JUMP_CELLS   = 20;
+		int const LERP_FRAMES  = 15;     // ~1 second of ease-in
+
+		// Refresh the power grid so the hottest-sector query has fresh data.
+		LLMAdvisor_Compute_Power_Grid();
+
+		int hot_score = 0;
+		int hot_cell  = LLMAdvisor_Get_Hottest_Fight_Cell(&hot_score);
+
+		if (hot_cell != 0) {
+			COORDINATE hot_coord = Cell_Coord((CELL)hot_cell);
+
+			if (!s_initialized) {
+				s_cam_current = hot_coord;
+				s_cam_target  = hot_coord;
+				s_scene_locked_ms = GetTickCount();
+				s_last_hot_score = hot_score;
+				s_initialized = true;
+				DLLExportClass::On_Center_Camera(PlayerPtr,
+					Coord_X(hot_coord), Coord_Y(hot_coord));
+			} else {
+				// Distance from CURRENT target to the hot sector (in cells).
+				int hx = Cell_X(Coord_Cell(hot_coord));
+				int hy = Cell_Y(Coord_Cell(hot_coord));
+				int tx = Cell_X(Coord_Cell(s_cam_target));
+				int ty = Cell_Y(Coord_Cell(s_cam_target));
+				int dx = hx - tx, dy = hy - ty;
+				// Cheap distance (no sqrt): use max + half-min approximation.
+			int adx = (dx < 0) ? -dx : dx;
+			int ady = (dy < 0) ? -dy : dy;
+			int d_cells = (adx > ady) ? (adx + ady/2) : (ady + adx/2);
+
+				// Only consider a new scene if dwell has elapsed. Inside
+				// the dwell window, the old scene is "locked".
+				DWORD dwell_elapsed = GetTickCount() - s_scene_locked_ms;
+				bool can_switch = (dwell_elapsed >= DWELL_MS);
+
+				// Fast-path: if current hot score dropped hard (fight
+				// ended), let us switch earlier — no point staring at
+				// a settled scene.
+				if (hot_score < s_last_hot_score / 3 && dwell_elapsed >= FAST_SWITCH_MS) {
+					can_switch = true;
+				}
+
+				if (can_switch && d_cells > 4) {
+					s_cam_target = hot_coord;
+					s_scene_locked_ms = GetTickCount();
+					s_last_hot_score = hot_score;
+					if (d_cells > JUMP_CELLS) {
+						// Instant jump.
+						s_cam_current = hot_coord;
+						DLLExportClass::On_Center_Camera(PlayerPtr,
+							Coord_X(hot_coord), Coord_Y(hot_coord));
+					}
+					// else: smooth lerp handled below.
+				}
+			}
+
+			// Lerp current -> target each frame for smooth pans.
+			if (s_cam_current != s_cam_target) {
+				int cx = Coord_X(s_cam_current);
+				int cy = Coord_Y(s_cam_current);
+				int tx = Coord_X(s_cam_target);
+				int ty = Coord_Y(s_cam_target);
+				// Ease: move 1/LERP_FRAMES of the remaining distance per frame.
+				int new_x = cx + (tx - cx) / LERP_FRAMES;
+				int new_y = cy + (ty - cy) / LERP_FRAMES;
+				// Snap if within small epsilon.
+				if (abs(new_x - tx) < 128) new_x = tx;
+				if (abs(new_y - ty) < 128) new_y = ty;
+				s_cam_current = XY_Coord(new_x, new_y);
+				DLLExportClass::On_Center_Camera(PlayerPtr,
+					Coord_X(s_cam_current), Coord_Y(s_cam_current));
+			}
+		}
+	}
 
 	/*
 	**	Manage the inter-player message list.  If Manage() returns true, it means
@@ -4427,6 +4577,11 @@ bool DLLExportClass::Get_Sidebar_State(uint64 player_id, unsigned char *buffer_i
 		sidebar->RepairBtnEnabled = PlayerPtr->BScan > 0;
 		sidebar->SellBtnEnabled = PlayerPtr->BScan > 0;
 		sidebar->RadarMapActive = PlayerPtr->Radar == RADAR_ON;
+		// AI-only spectator: keep the minimap on even after the hijacked
+		// player house dies, so the observer can still see the whole map.
+		if (AIBoost.AIOnlyMode != 0) {
+			sidebar->RadarMapActive = true;
+		}
 
 
 		// A. Get the DestroyedBuildings and DestroyedInfantry stats if they are available at this point
@@ -6308,6 +6463,16 @@ bool DLLExportClass::Get_Player_Info_State(uint64 player_id, unsigned char *buff
 	player_info->HomeCellX = Cell_X(MultiplayerStartPositions[CurrentLocalPlayerIndex]);
 	player_info->HomeCellY = Cell_Y(MultiplayerStartPositions[CurrentLocalPlayerIndex]);
 	player_info->IsDefeated = PlayerPtr->IsDefeated;
+	// AI-only spectator: report the hijacked player house as not-defeated
+	// to the Glyphx UI so it doesn't hide the minimap / HUD when the
+	// observer's own base dies. Real defeat state is still tracked on
+	// the HouseClass so num_alive counting in HOUSE.CPP is correct.
+	// Once the match is actually over (PlayerWins/Loses), STOP lying —
+	// the score presenter expects truthful defeat state. Lying here was
+	// crashing the score screen.
+	if (AIBoost.AIOnlyMode != 0 && GameActive && !PlayerWins && !PlayerLoses) {
+		player_info->IsDefeated = false;
+	}
 
 	// Can see other players' power if ally (except for the player themself) or spying on a power plant
 	// Can see other players' money if spying on a resource building
@@ -6392,6 +6557,15 @@ bool DLLExportClass::Get_Player_Info_State(uint64 player_id, unsigned char *buff
 
 	// Radar jammed
 	player_info->IsRadarJammed = Map.Get_Jammed(PlayerPtr);
+	// AI-only spectator: force un-jammed so the minimap renders cleanly
+	// instead of showing the radar-jam static effect. The hijacked house
+	// owns no radar building so the base path reports jammed=true until
+	// IsGPSActive flips; keep the override here so nothing can bring it
+	// back (jamming aura from gap generators, flip-flops from the radar
+	// activate state machine, etc.).
+	if (AIBoost.AIOnlyMode != 0) {
+		player_info->IsRadarJammed = false;
+	}
 
 	return true;
 };

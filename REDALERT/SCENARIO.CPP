@@ -60,6 +60,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"aiboost.h"
 #ifdef WIN32
 #include "tcpip.h"
 #include "ccdde.h"
@@ -2861,6 +2862,21 @@ void Assign_Houses(void)
 		housep->Control.TechLevel = _build_tech[BuildLevel];
 
 		housep->Assign_Handicap(Scen.Difficulty);
+
+		// AI-ONLY MODE — flip the player's own house to AI so the
+		// match runs hands-off. PlayerPtr still gets set so camera
+		// and UI have a subject, but the house runs AI logic like the
+		// other slots. Pattern mirrors DLLInterface.cpp disconnect
+		// handler (line ~2077) which does the same takeover when a
+		// human player drops out of a multiplayer game.
+		if (AIBoost.AIOnlyMode != 0 && housep == PlayerPtr) {
+			housep->WasHuman = true;          // remember origin for GameOver screen
+			housep->IsHuman = false;
+			housep->IsStarted = true;
+			housep->IsBaseBuilding = true;    // critical — else AI logic stays dormant
+			housep->IsAlerted = true;
+			housep->IQ = Rule.MaxIQ;
+		}
 
 		//.....................................................................
 		// Record where we placed this player

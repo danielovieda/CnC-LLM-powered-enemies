@@ -709,6 +709,13 @@ void CellClass::Occupy_Up(ObjectClass * object)
 			optr = optr->Next;
 		}
 //		assert(found);
+		// FIX: even if the object wasn't in this cell's occupier chain,
+		// clear its Next pointer so stale links don't corrupt OTHER
+		// cells' chains. Without this, a half-removed object can cause
+		// phantom occupants and false MOVE_NO returns later.
+		if (!found) {
+			object->Next = 0;
+		}
 	}
 	Map.Radar_Pixel(Cell_Number());
 

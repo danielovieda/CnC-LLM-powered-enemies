@@ -79,6 +79,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"aiboost.h"
 
 
 /***********************************************************************************************
@@ -123,6 +124,9 @@ FootClass::FootClass(RTTIType rtti, int id, HousesType house) :
 	PathThreshhold(MOVE_CLOAK),
 	PathDelay(0),
 	TryTryAgain(PATH_RETRY),
+	MovingBlockTries(0),
+	LastSeenCoord(0),
+	StuckSinceFrame(0),
 	BaseAttackTimer(0),
 	FormationSpeed(SPEED_FOOT),
 	FormationMaxSpeed(MPH_IMMOBILE),
@@ -391,6 +395,7 @@ bool FootClass::Basic_Path(void)
 			**	failure, then try a more severe path method until the
 			**	maximum severity is reached.
 			*/
+			MoveType saved_threshold = PathThreshhold;
 			for (;;) {
 				path = Find_Path(cell, &workpath1[0], sizeof(workpath1), PathThreshhold);
 				if (path && path->Cost) {
@@ -407,6 +412,11 @@ bool FootClass::Basic_Path(void)
 				PathThreshhold++;
 				if (PathThreshhold > maxtype) break;
 			}
+			// FIX: reset PathThreshhold to its starting value after the
+			// search. Without this, escalated thresholds persist across
+			// calls and future paths use looser standards (worse paths,
+			// more likely to get stuck).
+			PathThreshhold = saved_threshold;
 
 #ifdef NEVER
 			/*
@@ -561,6 +571,42 @@ int FootClass::Mission_Attack(void)
 {
 	assert(IsActive);
 	if (Target_Legal(TarCom)) {
+
+		/*
+		**	Chase-into-base guard: if an AI-owned unit is pursuing a mobile
+		**	target (unit/infantry -- typical case is a harvester running for
+		**	home) and the pursuit has dragged it into an enemy base (>= 2
+		**	hostile armed structures within 6 cells), break off rather than
+		**	suicide under base-defense fire. Requires the unit to already be
+		**	hurt so we don't prematurely abandon a worthwhile kill.
+		*/
+		HouseClass * myhouse = (HouseClass *)House;
+		if (myhouse != NULL && !myhouse->IsHuman &&
+		    !Is_Target_Building(TarCom) &&
+		    (Is_Target_Unit(TarCom) || Is_Target_Infantry(TarCom))) {
+
+			if (Health_Ratio() < Rule.ConditionYellow) {
+				COORDINATE mycoord = Center_Coord();
+				int threat = 0;
+				for (int bi = 0; bi < Buildings.Count(); bi++) {
+					BuildingClass const * bb = Buildings.Ptr(bi);
+					if (bb == NULL || bb->IsInLimbo || bb->Strength <= 0) continue;
+					if (myhouse->Is_Ally(bb)) continue;
+					if (!(bb->Anti_Armor() || bb->Anti_Infantry() || bb->Anti_Air())) continue;
+					if (::Distance(mycoord, bb->Center_Coord()) > CELL_LEPTON_W * 9) continue;
+					threat++;
+					if (threat >= 2) break;
+				}
+				if (threat >= 2) {
+					// Retreat: drop target + scatter away from the threat.
+					Assign_Target(TARGET_NONE);
+					Assign_Destination(TARGET_NONE);
+					Scatter(mycoord, true, true);
+					return(MissionControl[Mission].Normal_Delay() + Random_Pick(0, 2));
+				}
+			}
+		}
+
 		Approach_Target();
 	} else {
 		Enter_Idle_Mode();
@@ -1176,6 +1222,60 @@ ResultType FootClass::Take_Damage(int & damage, int distance, WarheadType warhea
 					Assign_Mission(MISSION_HUNT);
 				}
 
+				// SQUADMATE CALL FOR HELP — when an AI unit takes damage,
+				// broadcast the attacker to all friendlies within ~8 cells
+				// that aren't already engaged. Fixes the "lone tank dies
+				// while 4 staged tanks 3 cells away do nothing" problem
+				// when rocket soldiers kite at max range.
+				HouseClass * my_house_p = (HouseClass *)House;
+				HouseClass * src_house_p = (source != NULL) ? (HouseClass *)source->House : NULL;
+				if (my_house_p != NULL && !my_house_p->IsHuman && source != NULL && source->IsActive &&
+				    src_house_p != NULL && src_house_p != my_house_p) {
+					TARGET attacker_tgt = source->As_Target();
+					int my_cx = Cell_X(Coord_Cell(Coord));
+					int my_cy = Cell_Y(Coord_Cell(Coord));
+					int const HELP_RADIUS_SQ = 64;  // 8 cells
+					int helpers = 0;
+
+					for (int ui = 0; ui < Units.Count() && helpers < 6; ui++) {
+						UnitClass * buddy = Units.Ptr(ui);
+						if (buddy == NULL || buddy->IsInLimbo || buddy->Strength <= 0) continue;
+						if (buddy == this) continue;
+						if ((HouseClass *)buddy->House != my_house_p) continue;
+						UnitType ut = *buddy;
+						if (ut == UNIT_HARVESTER || ut == UNIT_MCV) continue;
+						if (buddy->TarCom != TARGET_NONE) continue;  // already engaged
+						if (!buddy->Is_Weapon_Equipped()) continue;
+						int dx = Cell_X(Coord_Cell(buddy->Coord)) - my_cx;
+						int dy = Cell_Y(Coord_Cell(buddy->Coord)) - my_cy;
+						if (dx*dx + dy*dy > HELP_RADIUS_SQ) continue;
+						buddy->Assign_Target(attacker_tgt);
+						if (buddy->Mission == MISSION_GUARD_AREA ||
+						    buddy->Mission == MISSION_GUARD) {
+							buddy->Assign_Mission(MISSION_ATTACK);
+						}
+						helpers++;
+					}
+					for (int ii = 0; ii < Infantry.Count() && helpers < 6; ii++) {
+						InfantryClass * buddy = Infantry.Ptr(ii);
+						if (buddy == NULL || buddy->IsInLimbo || buddy->Strength <= 0) continue;
+						if (buddy == this) continue;
+						if ((HouseClass *)buddy->House != my_house_p) continue;
+						if (*buddy == INFANTRY_MEDIC || *buddy == INFANTRY_RENOVATOR) continue;
+						if (buddy->TarCom != TARGET_NONE) continue;
+						if (!buddy->Is_Weapon_Equipped()) continue;
+						int dx = Cell_X(Coord_Cell(buddy->Coord)) - my_cx;
+						int dy = Cell_Y(Coord_Cell(buddy->Coord)) - my_cy;
+						if (dx*dx + dy*dy > HELP_RADIUS_SQ) continue;
+						buddy->Assign_Target(attacker_tgt);
+						if (buddy->Mission == MISSION_GUARD_AREA ||
+						    buddy->Mission == MISSION_GUARD) {
+							buddy->Assign_Mission(MISSION_ATTACK);
+						}
+						helpers++;
+					}
+				}
+
 				/*
 				**	Simple retaliation cannot occur because the source of the damage
 				**	is too far away. If scatter logic is enabled, then scatter now.
@@ -1748,7 +1848,13 @@ int FootClass::Mission_Enter(void)
 		**	If the transport says to "bug off", then abort the enter mission. The transport may
 		**	likely say all is 'ok' with the "RADIO ROGER", then try again later.
 		*/
-		if (Transmit_Message(RADIO_DOCKING, contact) != RADIO_ROGER && !IsTethered) {
+		// Removed the `!IsTethered` gate: the original code left tethered
+		// harvesters stuck forever when the refinery kept responding
+		// non-ROGER (BSTATE_FULL / busy). Now we always break off on
+		// rejection -- Transmit_Message(RADIO_OVER_OUT) clears the
+		// tether cleanly and Enter_Idle_Mode returns us to a productive
+		// mission.
+		if (Transmit_Message(RADIO_DOCKING, contact) != RADIO_ROGER) {
 			Transmit_Message(RADIO_OVER_OUT);
 			Enter_Idle_Mode();
 		}
@@ -2322,6 +2428,31 @@ void FootClass::Handle_Navigation_List(void)
 			Assign_Destination(target);
 			memmove(&NavQueue[0], &NavQueue[1], sizeof(NavQueue)-sizeof(NavQueue[0]));
 			NavQueue[ARRAY_SIZE(NavQueue)-1] = TARGET_NONE;
+
+			/*
+			**	Traffic-jam bailout (AI-Boost2): if pathfinding around a jam
+			**	left us standing on the very cell we just dequeued, the unit
+			**	will otherwise freeze there. Pop the next waypoint instead
+			**	so forward progress resumes.
+			*/
+			if (AIBoost.NavQueueBailoutEnabled &&
+			    ::As_Cell(target) == Coord_Cell(Coord)) {
+				TARGET next = NavQueue[0];
+				if (Target_Legal(next)) {
+					Assign_Destination(next);
+					memmove(&NavQueue[0], &NavQueue[1], sizeof(NavQueue)-sizeof(NavQueue[0]));
+					NavQueue[ARRAY_SIZE(NavQueue)-1] = TARGET_NONE;
+					if (IsNavQueueLoop) {
+						for (int index = 0; index < ARRAY_SIZE(NavQueue); index++) {
+							if (NavQueue[index] == TARGET_NONE) {
+								NavQueue[index] = next;
+								break;
+							}
+						}
+					}
+					target = next;
+				}
+			}
 
 			/*
 			**	If the navigation queue is to loop (indefinately), then append the

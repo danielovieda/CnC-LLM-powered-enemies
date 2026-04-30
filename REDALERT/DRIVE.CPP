@@ -793,6 +793,11 @@ bool DriveClass::While_Moving(void)
 				Stop_Driver();
 				TrackNumber = -1;
 				TrackIndex = NULL;
+				// FIX: explicitly clear IsDriving before the per-cell
+				// processing so any callbacks that consult driving state
+				// see consistent values during the Mark_Down/Mark_Up
+				// window.
+				IsDriving = false;
 
 				/*
 				**	Perform "per cell" activities.
@@ -992,6 +997,18 @@ bool DriveClass::Start_Of_Move(void)
 					if (!IsActive) return(false);
 					if (IsNewNavCom) Sound_Effect(VOC_SCOLD);
 					IsNewNavCom = false;
+
+					// FIX: if a harvester just had its NavCom cleared
+					// because of a hard path failure, the
+					// MISSION_HARVEST state machine won't restart on
+					// its own. Force a re-entry so it re-derives a
+					// destination (find ore or find refinery based on
+					// cargo state).
+					if (What_Am_I() == RTTI_UNIT &&
+					    *((UnitClass *)this) == UNIT_HARVESTER &&
+					    Mission == MISSION_HARVEST) {
+						Assign_Mission(MISSION_HARVEST);
+					}
 				}
 			}
 
@@ -1107,6 +1124,18 @@ bool DriveClass::Start_Of_Move(void)
 			Stop_Driver();
 			if (cando != MOVE_MOVING_BLOCK) {
 			 	Path[0] = FACING_NONE;		// Path is blocked!
+				MovingBlockTries = 0;
+			} else {
+				// FIX: cap consecutive MOVE_MOVING_BLOCK retries. Once
+				// the same blocked cell has been retried > 4 times,
+				// invalidate the cached path so Find_Path runs fresh
+				// next tick. Stops the "blocker disappeared but the
+				// cached path still says go" infinite-wait loop.
+				MovingBlockTries++;
+				if (MovingBlockTries > 4) {
+					Path[0] = FACING_NONE;
+					MovingBlockTries = 0;
+				}
 			}
 
 			/*
@@ -1172,6 +1201,7 @@ bool DriveClass::Start_Of_Move(void)
 		 	dest = NULL;
 		} else {
 
+			MovingBlockTries = 0;   // successful step -> reset the retry counter
 			Overrun_Square(Coord_Cell(dest), true);
 
 			/*

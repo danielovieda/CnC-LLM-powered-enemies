@@ -3206,6 +3206,12 @@ int DisplayClass::TacticalClass::Action(unsigned flags, KeyNumType & key)
 				action = ACTION_NUKE_BOMB;
 			}
 
+			// Repurposed GPS slot acts as Ion Cannon click-target;
+			// reuse the nuke cursor visual.
+			if (Map.IsTargettingMode == SPC_GPS) {
+				action = ACTION_NUKE_BOMB;
+			}
+
 			if (Map.IsTargettingMode == SPC_PARA_BOMB) {
 				action = ACTION_PARA_BOMB;
 			}
@@ -4098,7 +4104,10 @@ void DisplayClass::Mouse_Left_Release(CELL cell, int x, int y, ObjectClass * obj
 				}
 
 				if (action == ACTION_NUKE_BOMB) {
-					OutList.Add(EventClass(EventClass::SPECIAL_PLACE, SPC_NUCLEAR_BOMB, cell));
+					// We piggyback the nuke action for SPC_GPS (ion cannon).
+					// Disambiguate by current targeting mode.
+					SpecialWeaponType sw = (Map.IsTargettingMode == SPC_GPS) ? SPC_GPS : SPC_NUCLEAR_BOMB;
+					OutList.Add(EventClass(EventClass::SPECIAL_PLACE, sw, cell));
 				}
 
 				if (action == ACTION_PARA_BOMB) {

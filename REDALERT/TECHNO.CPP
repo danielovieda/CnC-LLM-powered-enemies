@@ -159,7 +159,7 @@ const char* NewName[] = {
 	"Scout Ant",	  			"Kundschafter-Ameise",
 	"Warrior Ant",    		"Krieger-Ameise",
 	"Fire Ant",	  				"Feuer-Ameise",
-	"Queen Ant",	  			"Ameisenk”nigin",
+	"Queen Ant",	  			"Ameisenkï¿½nigin",
 	"ATS",						"Angriffs-U-Boot",
 	"Tesla Tank",	  			"Telsapanzer",
 	"Volkov",  					"Modell Volkov",
@@ -175,7 +175,7 @@ const char* NewName[] = {
 #ifdef FRENCH
 const char* NewName[] = {
 	"Scout Ant",	  			"Fourmi de Reconnaissance",
-	"Warrior Ant",    		"Fourmi GuerriŠre",
+	"Warrior Ant",    		"Fourmi Guerriï¿½re",
 	"Fire Ant",	  				"Fourmi Lance-Flammes",
 	"Queen Ant",	  			"Reine des Fourmis",
 	"ATS", 						"SMTA",
@@ -183,9 +183,9 @@ const char* NewName[] = {
 	"Volkov",  					"Volkov",
 	"Chitzkoi", 				"Cyber-Chien",
 	"Stavros",					"Stavros",
-	"F-A Longbow",				"HAA (H‚licoptŠre d'Assaut Avanc‚)",
-	"Civilian Specialist",	"Sp‚cialiste Civil",
-	"Alloy Facility",			"Usine M‚tallurgique",
+	"F-A Longbow",				"HAA (Hï¿½licoptï¿½re d'Assaut Avancï¿½)",
+	"Civilian Specialist",	"Spï¿½cialiste Civil",
+	"Alloy Facility",			"Usine Mï¿½tallurgique",
 	NULL,
 	};
 
@@ -1720,6 +1720,47 @@ bool TechnoClass::Evaluate_Object(ThreatType method, int mask, int range, Techno
 	*/
 	int rawval = object->Value();
 	value = rawval + object->Crew.Kills;
+
+	/*
+	**	HARVESTER DEPRIORITIZATION (ground autotarget). Stock RA's
+	**	Evaluate_Object stacked an enemy-owned x3 boost AND an
+	**	outside-the-base x2 boost on every target. Harvesters spend
+	**	their lives at the ore field (always outside the base zone)
+	**	with a high cost-value, so they ended up as the juiciest
+	**	target a HUNT-mission tank could find â€” opening waves
+	**	consistently veered off to chase them instead of pushing the
+	**	enemy base. Cut harvester value to 1/8 BEFORE the multipliers
+	**	apply so they're at the bottom of the priority list. AI only;
+	**	human player autotargeting unchanged.
+	*/
+	if (!House->IsHuman && otype == RTTI_UNIT &&
+	    *((UnitClass const *)object) == UNIT_HARVESTER) {
+		value /= 8;
+	}
+
+	/*
+	**	HEAVY-HITTER PRIORITY (AI group focus-fire). Multiplies the
+	**	perceived value of high-threat enemy units so AI autotarget
+	**	converges on them ahead of softer targets. When 5 tanks in a
+	**	wave all evaluate the same enemy Mammoth as 5x juicier, they
+	**	pile on and burn it down before it can kill them piecemeal.
+	*/
+	if (!House->IsHuman && otype == RTTI_UNIT) {
+		UnitType ut = *((UnitClass const *)object);
+		switch (ut) {
+			case UNIT_HTANK:        value *= 5; break;  // Mammoth
+			case UNIT_V2_LAUNCHER:  value *= 4; break;  // siege
+#ifdef FIXIT_CSII
+			case UNIT_TESLATANK:    value *= 3; break;
+			case UNIT_CHRONOTANK:   value *= 3; break;
+			case UNIT_DEMOTRUCK:    value *= 4; break;  // nuke on wheels
+#endif
+			case UNIT_MTANK:        value *= 3; break;  // Heavy
+			case UNIT_MTANK2:       value = (value * 3) / 2; break; // Medium (1.5x)
+			case UNIT_ARTY:         value *= 3; break;  // artillery
+			default: break;
+		}
+	}
 
 	/*
 	**	If the candidate object is owned by the designated enemy of this house, then
@@ -6515,12 +6556,19 @@ int TechnoTypeClass::Time_To_Build(HousesType house) const
 	}
 
 	/*
-	**	Adjust time according to IQ setting of computer controlled house. The
-	**	build time will range from double normal time at the slowest to
-	**	just normal time at the fastest.
+	**	AI BUILD-SPEED OVERRIDE. Stock RA penalised AI houses by up to 2x
+	**	build time based on IQ/difficulty â€” the reason AI tank production
+	**	always felt anaemic vs a human spamming clicks. We kill the
+	**	slowdown and apply a flat 30% speed-up for AI vehicles so the
+	**	"ABB" mentality actually produces visible armor from the first
+	**	war factory. Human builds untouched.
 	*/
-	if (!hptr->IsHuman && Rule.Diff[hptr->Difficulty].IsBuildSlowdown) {
-		time = time * Inverse(fixed(hptr->IQ + Rule.MaxIQ, Rule.MaxIQ * 2));
+	if (!hptr->IsHuman) {
+		// AI build at 42.5% of normal time = ~2.35x faster per factory.
+		// Was 50% (2x); bumped 15% faster on top of that. Combined
+		// with rotation parallelizing across multiple WFs/Barracks/CYs,
+		// AI build output should outpace a click-spamming human.
+		time = (time * 425) / 1000;
 	}
 
 	/*

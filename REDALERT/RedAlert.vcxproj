@@ -118,6 +118,8 @@
     <ClCompile Include="ABSTRACT.CPP" />
     <ClCompile Include="ADATA.CPP" />
     <ClCompile Include="ADPCM.CPP" />
+    <ClCompile Include="AIBOOST.CPP" />
+    <ClCompile Include="LLMADVISOR.CPP" />
     <ClCompile Include="AIRCRAFT.CPP" />
     <ClCompile Include="ANIM.CPP" />
     <ClCompile Include="AUDIO.CPP" />
@@ -409,6 +411,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="ABSTRACT.H" />
+    <ClInclude Include="AIBOOST.H" />
+    <ClInclude Include="LLMADVISOR.H" />
     <ClInclude Include="AIRCRAFT.H" />
     <ClInclude Include="ANIM.H" />
     <ClInclude Include="AUDIO.H" />

@@ -1626,7 +1626,9 @@ BuildingClass::BuildingClass(StructType type, HousesType house) :
 	WhomToRepay(TARGET_NONE),
 	AnimToTrack(TARGET_NONE),
 	LastStrength(0),
-	PlacementDelay(0)
+	PlacementDelay(0),
+	LastDockFrame(Frame),
+	AIThisIsPrimaryFactory(true)
 {
 	House->Tracking_Add(this);
 	IsSecondShot = !Class->Is_Two_Shooter();
@@ -5628,11 +5630,53 @@ void BuildingClass::Factory_AI(void)
 			} else {
 
 				/*
+				**	Primary-factory rotation (ported from AI-Boost2). For AI
+				**	houses, only one factory of each type is allowed to start
+				**	production on a given tick -- the Nth one, where N is the
+				**	rotating AICurrentSelected* counter on the house. Set the
+				**	flag true only on the matching building and false on all
+				**	siblings of the same type. Human-owned buildings keep the
+				**	default (true) so vanilla queue-driven production is
+				**	untouched.
+				*/
+				if (!House->IsHuman &&
+				    (*this == STRUCT_WEAP || *this == STRUCT_BARRACKS ||
+				     *this == STRUCT_TENT || *this == STRUCT_SUB_PEN ||
+				     *this == STRUCT_SHIP_YARD || *this == STRUCT_CONST)) {
+					int match_weap = 0, match_barrack = 0, match_tent = 0;
+					int match_subpen = 0, match_shipyard = 0, match_const = 0;
+					for (int BuildingIndex = 0; BuildingIndex < Buildings.Count(); BuildingIndex++) {
+						BuildingClass * b = Buildings.Ptr(BuildingIndex);
+						if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+						if ((HouseClass *)b->House != (HouseClass *)this->House) continue;
+						if (*b == STRUCT_WEAP) {
+							match_weap++;
+							b->AIThisIsPrimaryFactory = (match_weap == House->AICurrentSelectedWeap);
+						} else if (*b == STRUCT_BARRACKS) {
+							match_barrack++;
+							b->AIThisIsPrimaryFactory = (match_barrack == House->AICurrentSelectedBarrack);
+						} else if (*b == STRUCT_TENT) {
+							match_tent++;
+							b->AIThisIsPrimaryFactory = (match_tent == House->AICurrentSelectedTent);
+						} else if (*b == STRUCT_SUB_PEN) {
+							match_subpen++;
+							b->AIThisIsPrimaryFactory = (match_subpen == House->AICurrentSelectedSubPen);
+						} else if (*b == STRUCT_SHIP_YARD) {
+							match_shipyard++;
+							b->AIThisIsPrimaryFactory = (match_shipyard == House->AICurrentSelectedShipYard);
+						} else if (*b == STRUCT_CONST) {
+							match_const++;
+							b->AIThisIsPrimaryFactory = (match_const == House->AICurrentSelectedConstYard);
+						}
+					}
+				}
+
+				/*
 				**	Only look to start production if there is at least a small amount of
 				**	money available. In cases where there is no practical money left, then
 				**	production can never complete -- don't bother starting it.
 				*/
-				if (House->IsStarted && House->Available_Money() > 10) {
+				if (House->IsStarted && House->Available_Money() > 10 && AIThisIsPrimaryFactory) {
 					TechnoTypeClass const * techno = House->Suggest_New_Object(Class->ToBuild, *this == STRUCT_KENNEL);
 
 					/*

@@ -1,0 +1,93 @@
+{
+  "log_file": "ra_decisions_20260416_153335.jsonl",
+  "game_duration_min": 104.0,
+  "real_duration_min_approx": 35,
+  "houses_initial": 7,
+  "houses_surviving": 3,
+  "eliminations": ["h14", "h15", "h17", "h19"],
+  "winner": "STALEMATE (h13=10 vs h16=11 vs h18=0)",
+  "score": 6,
+  "score_out_of": 10,
+  "grade": "B-",
+  "headline": "4 elims, 3 survivors, stalemate forming. STALEMATE_BREAKER: 0 \u2014 triggered 10 min too late for the user's patience.",
+  "cycles": {
+    "total": 35,
+    "empty": 0,
+    "empty_pct": 0
+  },
+  "decisions": {
+    "total": 147,
+    "attack_rate_pct": 74,
+    "dominant_strategy": "PUSH_BUILDING",
+    "dominant_pct": 74
+  },
+  "per_house_coverage": {
+    "h13": 35,
+    "h14": 30,
+    "h15": 3,
+    "h16": 35,
+    "h17": 14,
+    "h18": 26,
+    "h19": 4
+  },
+  "strategy_mix": {
+    "PUSH_BUILDING": 109,
+    "ARMY_BUILD": 24,
+    "BUILD_DEFENSES": 13,
+    "DEFEND": 1
+  },
+  "top_targets": {
+    "TURRET": 63,
+    "REFINERY": 17,
+    "TENT": 11,
+    "RADAR": 6,
+    "POWER_PLANT": 4,
+    "WAR_FACTORY": 4,
+    "MSLO": 2,
+    "TECH_CENTER": 2
+  },
+  "signals": {
+    "AUTO_AGGRO": 42,
+    "SLEDGEHAMMER": 81,
+    "STALEMATE_BREAKER": 0,
+    "BUILD_DEFENSES": 85,
+    "WHITE_TOWEL": 21,
+    "NUKE_FIRE": 0,
+    "ION_CANNON_FIRE": 24,
+    "HALLUCINATED": 48,
+    "TARGET_REJECT": 352
+  },
+  "findings": [
+    "STALEMATE_BREAKER: 0 \u2014 last elimination was h14 at ~85m. 20-min window = 105m trigger. Game terminated at 104m, just 1 min early.",
+    "TURRET: 63 of 109 attacks (58%) \u2014 armies walking into turret rings and dying",
+    "REFINERY: 17 picks (up from 3 last game) \u2014 some economy targeting happening naturally",
+    "ION_CANNON_FIRE: 24 \u2014 consistently firing now, good",
+    "NUKE_FIRE: still 0 \u2014 nuclear bomb has NEVER fired across all 14 games. Critical bug.",
+    "BUILD_DEFENSES: 85 \u2014 engine auto-urgency working well",
+    "h18 dropped to 0 armor but was still alive (had buildings) \u2014 WHITE_TOWEL should catch this"
+  ],
+  "stalemate_diagnosis": {
+    "survivors": "h13(10 armor) vs h16(11 armor) vs h18(0 armor, zombie)",
+    "stalemate_window": "85m to 104m = 19 min, needed 20 for breaker",
+    "turret_targets_pct": 58,
+    "refinery_targets_pct": 16,
+    "root_cause": "TURRET still top target. Armies attacking turrets head-on. Need target-approach alignment fix."
+  },
+  "rating_breakdown": {
+    "LLM_response_quality": 7,
+    "strategy_variety": 7,
+    "target_field_quality": 6,
+    "game_resolution": 4,
+    "per_house_coverage": 8,
+    "response_cadence": 5,
+    "defenses_built": 9,
+    "superweapons_used": 7
+  },
+  "model_current": "ra-commander",
+  "training_data": {
+    "total_pairs": 3477,
+    "games_scored": 14,
+    "avg_reward": 0.37
+  },
+  "next_up": "1) Reduce stalemate window 20m\u219215m. 2) Target-approach alignment: prefer HVTs on the same side as our approach vector. 3) Investigate NUKE_FIRE=0 bug."
+}

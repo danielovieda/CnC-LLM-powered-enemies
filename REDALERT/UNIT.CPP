@@ -98,6 +98,7 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"aiboost.h"
 #include "COORDA.h"
 
 
@@ -2511,6 +2512,15 @@ int UnitClass::Mission_Unload(void)
 				House->Harvested(credits);
 				Tiberium = Gold = Gems = 0;
 			}
+			// Stamp the refinery's LastDockFrame so the house AI can
+			// detect refineries that have gone idle (stale ore field,
+			// access blocked, etc.).
+			{
+				TechnoClass * partner = Contact_With_Whom();
+				if (partner != NULL && partner->What_Am_I() == RTTI_BUILDING) {
+					((BuildingClass *)partner)->LastDockFrame = Frame;
+				}
+			}
 			Transmit_Message(RADIO_OVER_OUT);
 
 			Assign_Mission(MISSION_HARVEST);
@@ -2926,8 +2936,18 @@ int UnitClass::Mission_Harvest(void)
 			}
 
 			/*
-			** Look for ore where we last found some - mine the same patch
+			** Look for ore where we last found some - mine the same patch.
+			**
+			** Memory randomization (AI-Boost2): periodically forget the
+			** last cell so the harvester re-scans from the refinery. Stops
+			** harvesters drifting ever further from the base over a long
+			** match as the nearest patch depletes.
 			*/
+			if (AIBoost.HarvesterMemoryPercent > 0 &&
+			    Target_Legal(ArchiveTarget) &&
+			    Percent_Chance(AIBoost.HarvesterMemoryPercent)) {
+				ArchiveTarget = 0;
+			}
 			if (Target_Legal(ArchiveTarget)) {
 				Assign_Destination(ArchiveTarget);
 				ArchiveTarget = 0;
@@ -3023,6 +3043,10 @@ int UnitClass::Mission_Harvest(void)
 						Speak(VOX_NEED_MO_CAPACITY);
 					}
 				} else {
+					// Original retry behavior: drive to a spot near the
+					// refinery and try again next tick. The refinery
+					// eventually frees up. (Earlier patch routed this to
+					// GOINGTOIDLE which stranded full harvesters.)
 					ScenarioInit++;
 					nearest = Find_Best_Refinery();
 					ScenarioInit--;
@@ -3313,24 +3337,37 @@ MoveType UnitClass::Can_Enter_Cell(CELL cell, FacingType ) const
 //						(Target_Legal(((FootClass *)obj)->NavCom) || ((FootClass *)obj)->IsDriving);
 
 			if (House->Is_Ally(obj)) {
-				if (is_moving) {
-					int face 		= Dir_Facing(PrimaryFacing);
-					int techface	= Dir_Facing(((FootClass const *)obj)->PrimaryFacing) ^4;
-					if (face == techface && Distance((AbstractClass const *)obj) <= 0x1FF) {
-						return(MOVE_NO);
+				/*
+				** HARVESTER OVERRIDE: harvesters are allowed to roll over
+				** their own (allied) crushable infantry. Stops the
+				** infinite "stuck behind a clump of friendly riflemen"
+				** problem that breaks AI economies. Cruel but effective.
+				*/
+				bool harv_crush_ally = (*this == UNIT_HARVESTER &&
+				                        obj->Class_Of().IsCrushable);
+				if (!harv_crush_ally) {
+					if (is_moving) {
+						int face 		= Dir_Facing(PrimaryFacing);
+						int techface	= Dir_Facing(((FootClass const *)obj)->PrimaryFacing) ^4;
+						if (face == techface && Distance((AbstractClass const *)obj) <= 0x1FF) {
+							return(MOVE_NO);
+						}
+						if (retval < MOVE_MOVING_BLOCK) retval = MOVE_MOVING_BLOCK;
+					} else {
+						if (obj->What_Am_I() == RTTI_BUILDING) return(MOVE_NO);
+
+						/*
+						**	If the blocking object is not in the same zone, then it certainly
+						**	isn't a temporary block, it is a permanent one.
+						*/
+						if (Map[Coord].Zones[Class->MZone] != cellptr->Zones[Class->MZone]) return(MOVE_NO);
+
+						if (retval < MOVE_TEMP) retval = MOVE_TEMP;
 					}
-					if (retval < MOVE_MOVING_BLOCK) retval = MOVE_MOVING_BLOCK;
-				} else {
-					if (obj->What_Am_I() == RTTI_BUILDING) return(MOVE_NO);
-
-					/*
-					**	If the blocking object is not in the same zone, then it certainly
-					**	isn't a temporary block, it is a permanent one.
-					*/
-					if (Map[Coord].Zones[Class->MZone] != cellptr->Zones[Class->MZone]) return(MOVE_NO);
-
-					if (retval < MOVE_TEMP) retval = MOVE_TEMP;
 				}
+				// else: fall through, treat the cell as passable. The
+				// harvester's Overrun_Square call (after the move) does
+				// the actual crush damage to the infantry.
 			} else {
 
 				/*
@@ -4461,8 +4498,64 @@ BuildingClass* UnitClass::Find_Best_Refinery(void) const
 	}
 
 	/*
-	**	Find nearby refinery and head to it?
+	**	Load-balanced refinery selection (AI-Boost2 / CFE Patch port). Score
+	**	each candidate refinery by its raw distance plus a penalty per
+	**	harvester already heading there; optionally allow this harvester to
+	**	"queue jump" past another one that is much further from the dock.
+	**	Falls back to the stock single-closest pick when the feature is
+	**	disabled or there's only one refinery in play.
 	*/
+	if (!AIBoost.HarvesterLoadBalancing) {
+		return Find_Docking_Bay(STRUCT_REFINERY, false);
+	}
+
+	BuildingClass * best = NULL;
+	int best_score = -1;
+
+	for (int bi = 0; bi < Buildings.Count(); bi++) {
+		BuildingClass * refinery = Buildings.Ptr(bi);
+		if (refinery == NULL || refinery->IsInLimbo) continue;
+		if ((HouseClass *)refinery->House != (HouseClass *)House) continue;
+		if (*refinery != STRUCT_REFINERY) continue;
+		if (refinery->Mission == MISSION_DECONSTRUCTION) continue;
+		if (Map[refinery->Center_Coord()].Zones[Techno_Type_Class()->MZone] !=
+		    Map[Center_Coord()].Zones[Techno_Type_Class()->MZone]) continue;
+		if (const_cast<UnitClass *>(this)->Transmit_Message(RADIO_CAN_LOAD, refinery) != RADIO_ROGER) continue;
+
+		int my_dist = Distance(refinery);
+
+		// Count other harvesters of my house already heading to this refinery,
+		// subject to queue-jump rules.
+		int pending = 0;
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * other = Units.Ptr(ui);
+			if (other == NULL || other == this) continue;
+			if (other->IsInLimbo || other->Strength <= 0) continue;
+			if ((HouseClass *)other->House != (HouseClass *)House) continue;
+			if (!other->Class->IsToHarvest) continue;
+			if (!Target_Legal(other->TiberiumUnloadRefinery)) continue;
+			if (As_Building(other->TiberiumUnloadRefinery) != refinery) continue;
+
+			if (AIBoost.HarvesterQueueJumping) {
+				int other_dist = other->Distance(refinery);
+				bool other_docked = other->In_Radio_Contact();
+				if (!other_docked &&
+				    (my_dist + AIBoost.HarvyCommunalismWeight) < other_dist &&
+				    other_dist > AIBoost.HarvyQueueJumpCutoff) {
+					continue; // I can beat them there; don't count.
+				}
+			}
+			pending++;
+		}
+
+		int score = my_dist + pending * AIBoost.HarvyThrashWeight;
+		if (best == NULL || score < best_score) {
+			best = refinery;
+			best_score = score;
+		}
+	}
+
+	if (best != NULL) return best;
 	return Find_Docking_Bay(STRUCT_REFINERY, false);
 }
 
@@ -4596,7 +4689,10 @@ void UnitClass::Overrun_Square(CELL cell, bool threaten)
 			ObjectClass * object = cellptr->Cell_Occupier();
 			int crushed = false;
 			while (object != NULL) {
-				if (object->Class_Of().IsCrushable && !House->Is_Ally(object) && Distance(object->Center_Coord()) < CELL_LEPTON_W/2) {
+				// Harvesters override the ally check so they can crush
+				// their own infantry that block harvest paths.
+				bool ally_ok = !House->Is_Ally(object) || (*this == UNIT_HARVESTER);
+				if (object->Class_Of().IsCrushable && ally_ok && Distance(object->Center_Coord()) < CELL_LEPTON_W/2) {
 
 #ifdef OBSOLETE
 					/*

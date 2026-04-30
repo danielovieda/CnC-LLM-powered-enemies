@@ -131,6 +131,8 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"aiboost.h"
+#include	"llmadvisor.h"
 #include	"vortex.h"
 
 //#include "WolDebug.h"
@@ -529,6 +531,13 @@ HouseClass::HouseClass(HousesType house) :
 	IsStarted(false),
 	IsAlerted(false),
 	IsBaseBuilding(false),
+	IsAIBoostedCredits(false),
+	IsSurrendered(false),
+	AIUnitWheelStep(0),
+	AISecretAgentPhase(0),
+	AISecretAgentLastFrame(0),
+	AINextCreditGiftFrame(0),
+	AIWaveCountInCycle(0),
 	IsDiscovered(false),
 	IsMaxedOut(false),
 	IsDefeated(false),
@@ -629,7 +638,36 @@ HouseClass::HouseClass(HousesType house) :
 	PreferredTarget(QUARRY_ANYTHING),
 	ScreenShakeTime(0),
 	Attack(0),
+	PrepStuckFrame(0),
 	Enemy(HOUSE_NONE),
+	// ZoneAttackPressure intentionally not in init list (POD array);
+	// zeroed below in body.
+	// Start "selected" counters at 1 so the very first BuildingClass::AI()
+	// tick already matches the first factory of each type and enables
+	// production before AI_Unit has had a chance to run and advance the
+	// counter. Without this, brand-new AI houses sit idle for a moment.
+	AICurrentSelectedWeap(1),
+	AICurrentSelectedBarrack(1),
+	AICurrentSelectedTent(1),
+	AICurrentSelectedSubPen(1),
+	AICurrentSelectedShipYard(1),
+	AICurrentSelectedConstYard(1),
+	AICurrentNrOfWEAPs(1),
+	AICurrentNrOfBarracks(1),
+	AICurrentNrOfTents(1),
+	AICurrentNrOfSubPens(1),
+	AICurrentNrOfShipYards(1),
+	AICurrentNrOfConstYards(1),
+	DoAntiHarvesterRun(false),
+	AIBoostStrategyMode(AI_STRATEGY_DYNAMIC),
+	AIBoostStrategyChosen(false),
+	FFAgame(false),
+	AIDetectedNavalWar(false),
+	AIDetectedHumanGroundWar(false),
+	CountFriendlyHouses(0),
+	CountEnemyHouses(0),
+	DynamicIQBoost(0),
+	TotalIQBoost(0),
 	AITimer(0),
 	UnitToTeleport(0),
 	BuildStructure(STRUCT_NONE),
@@ -649,6 +687,8 @@ HouseClass::HouseClass(HousesType house) :
 	RemapColor(Class->RemapColor),
 	DebugUnlockBuildables(false)
 {
+	for (int z = 0; z < ZONE_COUNT; z++) ZoneAttackPressure[z] = 0;
+
 	/*
 	**	Explicit in-place construction of the super weapons is
 	**	required here because the default constructor for super
@@ -769,6 +809,42 @@ bool HouseClass::Can_Build(ObjectTypeClass const * type, HousesType house) const
 	**	of who requests it.
 	*/
 	if (((TechnoTypeClass const *)type)->Level == -1) return(false);
+
+	/*
+	** Hard quantity caps for special units: Tanya and Phase Transport
+	** capped at 2 per house. Applies to both AI and human players.
+	** Note: UQuantity / IQuantity for Aftermath units are stored under
+	** wrapped indices (see Tracking_Add in HOUSE.CPP), so we count
+	** directly by iterating the per-house lists.
+	*/
+	if (type->What_Am_I() == RTTI_INFANTRYTYPE) {
+		InfantryType it = (InfantryType)((InfantryTypeClass const *)type)->Type;
+		if (it == INFANTRY_TANYA) {
+			int n = 0;
+			for (int i = 0; i < Infantry.Count(); i++) {
+				InfantryClass const * inf = Infantry.Ptr(i);
+				if (inf != NULL && !inf->IsInLimbo && inf->Strength > 0 &&
+				    (HouseClass const *)inf->House == this &&
+				    *inf == INFANTRY_TANYA) n++;
+			}
+			if (n >= 2) return(false);
+		}
+	}
+#ifdef FIXIT_PHASETRANSPORT
+	if (type->What_Am_I() == RTTI_UNITTYPE) {
+		UnitType ut = (UnitType)((UnitTypeClass const *)type)->Type;
+		if (ut == UNIT_PHASE) {
+			int n = 0;
+			for (int i = 0; i < Units.Count(); i++) {
+				UnitClass const * u = Units.Ptr(i);
+				if (u != NULL && !u->IsInLimbo && u->Strength > 0 &&
+				    (HouseClass const *)u->House == this &&
+				    *u == UNIT_PHASE) n++;
+			}
+			if (n >= 2) return(false);
+		}
+	}
+#endif
 
 #ifdef FIXIT_CSII	//	checked - ajw 9/28/98
 	/*
@@ -909,6 +985,1891 @@ extern bool MPSuperWeaponDisable;
  *=============================================================================================*/
 extern void Recalculate_Placement_Distances();
 
+
+/***********************************************************************************************
+ * HouseClass::Super_Unstick -- Scatter own units idle near production buildings.              *
+ *                                                                                             *
+ *    Periodic sweep for AI-controlled houses. If one of our units/infantry is sitting idle    *
+ *    close to one of our production buildings (factory, airstrip, refinery, barracks, etc.), *
+ *    force a Scatter so exit cells stay clear and new units can spawn/leave.                  *
+ *=============================================================================================*/
+void HouseClass::Super_Unstick(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+
+	static StructType const _production[] = {
+		STRUCT_WEAP, STRUCT_AIRSTRIP, STRUCT_REFINERY,
+		STRUCT_HELIPAD, STRUCT_BARRACKS, STRUCT_TENT, STRUCT_KENNEL,
+		STRUCT_REPAIR
+	};
+
+	/*
+	**	Pass 1 -- factory-exit sweep. Any of our idle non-harvester units/
+	**	infantry clustered close to a production building get scattered so
+	**	exit cells stay clear. Harvesters are skipped here because legitimate
+	**	refinery queuing looks the same as being stuck (Pass 3 handles them
+	**	with a dedicated health check).  Refineries get a wider sweep zone
+	**	since harvester approach paths are fragile and easily blocked.
+	*/
+	for (int bindex = 0; bindex < Buildings.Count(); bindex++) {
+		BuildingClass * b = Buildings.Ptr(bindex);
+		if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+
+		StructType st = *b;
+		bool is_production = false;
+		for (int s = 0; s < ARRAY_SIZE(_production); s++) {
+			if (_production[s] == st) { is_production = true; break; }
+		}
+		if (!is_production) continue;
+
+		COORDINATE bcoord = b->Center_Coord();
+		// 9-cell radius around refineries, 6 cells elsewhere.
+		int const nudge_range = (st == STRUCT_REFINERY) ? (CELL_LEPTON_W * 9)
+		                                                : (CELL_LEPTON_W * 6);
+
+		for (int uindex = 0; uindex < Units.Count(); uindex++) {
+			UnitClass * u = Units.Ptr(uindex);
+			if (u == NULL || u->IsInLimbo || (HouseClass *)u->House != this || u->Strength <= 0) continue;
+			if (*u == UNIT_HARVESTER) continue;           // Pass 3 owns harvester logic
+			if (Target_Legal(u->NavCom) || Target_Legal(u->TarCom)) continue;
+			if (u->Mission != MISSION_GUARD && u->Mission != MISSION_GUARD_AREA && u->Mission != MISSION_NONE) continue;
+			if (Distance(u->Center_Coord(), bcoord) < nudge_range) {
+				u->Scatter(0, true, true);
+			}
+		}
+
+		for (int iindex = 0; iindex < Infantry.Count(); iindex++) {
+			InfantryClass * i = Infantry.Ptr(iindex);
+			if (i == NULL || i->IsInLimbo || (HouseClass *)i->House != this || i->Strength <= 0) continue;
+			if (Target_Legal(i->NavCom) || Target_Legal(i->TarCom)) continue;
+			if (i->Mission != MISSION_GUARD && i->Mission != MISSION_GUARD_AREA && i->Mission != MISSION_NONE) continue;
+			if (Distance(i->Center_Coord(), bcoord) < nudge_range) {
+				i->Scatter(0, true, true);
+			}
+		}
+	}
+
+	// Pass 3 (harvester watchdog) moved to Harvester_Watchdog() so it can
+	// run for human-controlled houses too -- they have the same freeze
+	// patterns when refineries get clogged.
+	Harvester_Watchdog();
+
+	/*
+	**	Pass 2 -- base-interior geofence. Any idle armed unit/infantry that
+	**	is in ZONE_CORE (inside the base) gets redirected to the perimeter
+	**	via Where_To_Go so defenders ring the base instead of idling on top
+	**	of structures. Unarmed units (harvesters, engineers, MCVs) are left
+	**	alone since they have legitimate reasons to be inside the base.
+	*/
+	for (int uindex = 0; uindex < Units.Count(); uindex++) {
+		UnitClass * u = Units.Ptr(uindex);
+		if (u == NULL || u->IsInLimbo || (HouseClass *)u->House != this || u->Strength <= 0) continue;
+		if (!u->Is_Weapon_Equipped()) continue;
+		if (Target_Legal(u->NavCom) || Target_Legal(u->TarCom)) continue;
+		if (u->Mission != MISSION_GUARD && u->Mission != MISSION_GUARD_AREA) continue;
+		if (Which_Zone(u) != ZONE_CORE) continue;
+
+		CELL dest = Where_To_Go(u);
+		if (dest != 0) {
+			u->ArchiveTarget = ::As_Target(dest);
+			u->Assign_Mission(MISSION_GUARD_AREA);
+			u->Assign_Destination(::As_Target(dest));
+		}
+	}
+
+	for (int iindex = 0; iindex < Infantry.Count(); iindex++) {
+		InfantryClass * i = Infantry.Ptr(iindex);
+		if (i == NULL || i->IsInLimbo || (HouseClass *)i->House != this || i->Strength <= 0) continue;
+		if (!i->Is_Weapon_Equipped()) continue;
+		if (Target_Legal(i->NavCom) || Target_Legal(i->TarCom)) continue;
+		if (i->Mission != MISSION_GUARD && i->Mission != MISSION_GUARD_AREA) continue;
+		if (Which_Zone(i) != ZONE_CORE) continue;
+
+		// Don't fight the squad protocol: if this infantry is already
+		// grouped with at least 2 other friendly infantry nearby, leave
+		// it alone -- the cluster is fine even if it happens to be in
+		// ZONE_CORE.
+		int friends = 0;
+		for (int jj = 0; jj < Infantry.Count(); jj++) {
+			if (jj == iindex) continue;
+			InfantryClass const * f = Infantry.Ptr(jj);
+			if (f == NULL || f->IsInLimbo || (HouseClass *)f->House != this || f->Strength <= 0) continue;
+			if (::Distance(i->Center_Coord(), f->Center_Coord()) < CELL_LEPTON_W * 3) {
+				if (++friends >= 2) break;
+			}
+		}
+		if (friends >= 2) continue;
+
+		CELL dest = Where_To_Go(i);
+		if (dest != 0) {
+			i->ArchiveTarget = ::As_Target(dest);
+			i->Assign_Mission(MISSION_GUARD_AREA);
+			i->Assign_Destination(::As_Target(dest));
+		}
+	}
+
+	/*
+	**	Pass 4a -- harvester right-of-way. Any idle non-harvester AI unit
+	**	(or infantry) standing on an ore tile, or within 5 cells of an
+	**	owned harvester, gets scattered. This clears the path between the
+	**	ore field and the refinery so harvesters don't bump into idle
+	**	tanks.
+	*/
+	{
+		// Pre-collect harvester positions for cheap lookup.
+		COORDINATE harv_coords[64];
+		int harv_count = 0;
+		for (int hi = 0; hi < Units.Count() && harv_count < 64; hi++) {
+			UnitClass const * h = Units.Ptr(hi);
+			if (h == NULL || h->IsInLimbo || (HouseClass *)h->House != this || h->Strength <= 0) continue;
+			if (*h != UNIT_HARVESTER) continue;
+			harv_coords[harv_count++] = h->Center_Coord();
+		}
+
+		int const ROW_RADIUS = CELL_LEPTON_W * 5;
+
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * u = Units.Ptr(ui);
+			if (u == NULL || u->IsInLimbo || (HouseClass *)u->House != this || u->Strength <= 0) continue;
+			if (*u == UNIT_HARVESTER) continue;
+			if (Target_Legal(u->NavCom) || Target_Legal(u->TarCom)) continue;
+			if (u->Mission != MISSION_GUARD && u->Mission != MISSION_GUARD_AREA && u->Mission != MISSION_NONE) continue;
+
+			COORDINATE uc = u->Center_Coord();
+			CELL ucell = Coord_Cell(uc);
+			bool needs_move = false;
+
+			if (Map[ucell].Land_Type() == LAND_TIBERIUM) {
+				needs_move = true;
+			} else {
+				for (int hi = 0; hi < harv_count; hi++) {
+					if (::Distance(uc, harv_coords[hi]) < ROW_RADIUS) {
+						needs_move = true;
+						break;
+					}
+				}
+			}
+
+			if (needs_move) {
+				u->Scatter(0, true, true);
+			}
+		}
+
+		for (int ii = 0; ii < Infantry.Count(); ii++) {
+			InfantryClass * i = Infantry.Ptr(ii);
+			if (i == NULL || i->IsInLimbo || (HouseClass *)i->House != this || i->Strength <= 0) continue;
+			if (Target_Legal(i->NavCom) || Target_Legal(i->TarCom)) continue;
+			if (i->Mission != MISSION_GUARD && i->Mission != MISSION_GUARD_AREA && i->Mission != MISSION_NONE) continue;
+
+			COORDINATE ic = i->Center_Coord();
+			CELL icell = Coord_Cell(ic);
+			bool needs_move = false;
+
+			if (Map[icell].Land_Type() == LAND_TIBERIUM) {
+				needs_move = true;
+			} else {
+				for (int hi = 0; hi < harv_count; hi++) {
+					if (::Distance(ic, harv_coords[hi]) < ROW_RADIUS) {
+						needs_move = true;
+						break;
+					}
+				}
+			}
+
+			if (needs_move) {
+				i->Scatter(0, true, true);
+			}
+		}
+	}
+
+	/*
+	**	Pass 4 -- cluster jam breaker. When several idle AI units are packed
+	**	into a tight cluster with nothing to do, they're almost certainly
+	**	wedged against each other and the engine's pathfinder can't decide
+	**	who moves first. Scatter every member simultaneously so they each
+	**	pick a different adjacent free cell and disperse. Harvesters are
+	**	skipped (Pass 3 handles them with MISSION_HARVEST re-plan).
+	*/
+	for (int u1 = 0; u1 < Units.Count(); u1++) {
+		UnitClass * a = Units.Ptr(u1);
+		if (a == NULL || a->IsInLimbo || (HouseClass *)a->House != this || a->Strength <= 0) continue;
+		if (*a == UNIT_HARVESTER) continue;
+		if (Target_Legal(a->NavCom) || Target_Legal(a->TarCom)) continue;
+		if (a->Mission != MISSION_GUARD && a->Mission != MISSION_GUARD_AREA && a->Mission != MISSION_NONE) continue;
+
+		COORDINATE ac = a->Center_Coord();
+		int tight = 0;
+		for (int u2 = 0; u2 < Units.Count(); u2++) {
+			if (u2 == u1) continue;
+			UnitClass const * b = Units.Ptr(u2);
+			if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+			if (::Distance(ac, b->Center_Coord()) < CELL_LEPTON_W * 2) {
+				if (++tight >= 2) break;  // 3 total including self
+			}
+		}
+		if (tight >= 2) {
+			a->Scatter(0, true, true);
+		}
+	}
+
+	// Same for infantry but require a tighter jam (5 bodies in 2 cells)
+	// since infantry legitimately stand close together in squads.
+	for (int i1 = 0; i1 < Infantry.Count(); i1++) {
+		InfantryClass * a = Infantry.Ptr(i1);
+		if (a == NULL || a->IsInLimbo || (HouseClass *)a->House != this || a->Strength <= 0) continue;
+		if (Target_Legal(a->NavCom) || Target_Legal(a->TarCom)) continue;
+		if (a->Mission != MISSION_GUARD && a->Mission != MISSION_GUARD_AREA && a->Mission != MISSION_NONE) continue;
+
+		COORDINATE ac = a->Center_Coord();
+		int tight = 0;
+		for (int i2 = 0; i2 < Infantry.Count(); i2++) {
+			if (i2 == i1) continue;
+			InfantryClass const * b = Infantry.Ptr(i2);
+			if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+			if (::Distance(ac, b->Center_Coord()) < CELL_LEPTON_W * 2) {
+				if (++tight >= 4) break;  // 5 bodies in 2 cells = serious jam
+			}
+		}
+		if (tight >= 4) {
+			a->Scatter(0, true, true);
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Radar_Reveal_Cloaks -- Force enemy cloaked units near our radar to uncloak.     *
+ *                                                                                             *
+ *    For every owned radar dome, scan a 10-cell radius for enemy units, infantry, and         *
+ *    vessels that are currently cloaked. Force each to uncloak so base defenses can target    *
+ *    them. Lets radar play a real anti-stealth role rather than just enabling the radar map.  *
+ *=============================================================================================*/
+void HouseClass::Radar_Reveal_Cloaks(void)
+{
+	assert(Houses.ID(this) == ID);
+
+	int const REVEAL_RADIUS = CELL_LEPTON_W * 10;
+
+	for (int bi = 0; bi < Buildings.Count(); bi++) {
+		BuildingClass const * b = Buildings.Ptr(bi);
+		if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+		if (*b != STRUCT_RADAR) continue;
+
+		COORDINATE rcoord = b->Center_Coord();
+
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * u = Units.Ptr(ui);
+			if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+			if (Is_Ally(u)) continue;
+			if (!u->IsCloakable) continue;
+			if (::Distance(rcoord, u->Center_Coord()) <= REVEAL_RADIUS) {
+				u->Do_Uncloak();
+			}
+		}
+		for (int ii = 0; ii < Infantry.Count(); ii++) {
+			InfantryClass * i = Infantry.Ptr(ii);
+			if (i == NULL || i->IsInLimbo || i->Strength <= 0) continue;
+			if (Is_Ally(i)) continue;
+			if (!i->IsCloakable) continue;
+			if (::Distance(rcoord, i->Center_Coord()) <= REVEAL_RADIUS) {
+				i->Do_Uncloak();
+			}
+		}
+		for (int vi = 0; vi < Vessels.Count(); vi++) {
+			VesselClass * v = Vessels.Ptr(vi);
+			if (v == NULL || v->IsInLimbo || v->Strength <= 0) continue;
+			if (Is_Ally(v)) continue;
+			if (!v->IsCloakable) continue;
+			if (::Distance(rcoord, v->Center_Coord()) <= REVEAL_RADIUS) {
+				v->Do_Uncloak();
+			}
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Harvester_Watchdog -- Re-kick parked harvesters into MISSION_HARVEST.           *
+ *                                                                                             *
+ *    Runs for every house (human + AI). After the FINDHOME and MISSION_ENTER patches, a       *
+ *    harvester that gets bumped out of MISSION_HARVEST (e.g. refinery refused dock, dock      *
+ *    handshake failed) ends up parked in MISSION_GUARD next to the refinery doing nothing.    *
+ *    This watchdog reassigns MISSION_HARVEST so it re-enters the state machine. Harvesters    *
+ *    currently in MISSION_HARVEST / UNLOAD / ENTER are never touched.                         *
+ *=============================================================================================*/
+void HouseClass::Harvester_Watchdog(void)
+{
+	assert(Houses.ID(this) == ID);
+	for (int uindex = 0; uindex < Units.Count(); uindex++) {
+		UnitClass * u = Units.Ptr(uindex);
+		if (u == NULL || u->IsInLimbo || (HouseClass *)u->House != this || u->Strength <= 0) continue;
+		if (*u != UNIT_HARVESTER) continue;
+		if (u->Mission == MISSION_HARVEST) continue;
+		if (u->Mission == MISSION_UNLOAD)  continue;
+		if (u->Mission == MISSION_ENTER)   continue;
+		if (u->Mission == MISSION_MOVE && Target_Legal(u->NavCom)) continue;
+		if (u->IsTethered) continue;
+
+		// AGGRESSIVE UNSTICK: if the harvester is in this watchdog at
+		// all, it's been parked for at least one tick interval (~20s
+		// game). Crush any friendly infantry within 2 cells outright --
+		// they're blocking the harvester's path. Cruel but effective.
+		COORDINATE hcoord = u->Center_Coord();
+		for (int ii = 0; ii < Infantry.Count(); ii++) {
+			InfantryClass * inf = Infantry.Ptr(ii);
+			if (inf == NULL || inf->IsInLimbo || inf->Strength <= 0) continue;
+			if ((HouseClass *)inf->House != this) continue;
+			if (::Distance(hcoord, inf->Center_Coord()) > CELL_LEPTON_W * 2) continue;
+			int dmg = inf->Strength;   // one-shot kill
+			inf->Take_Damage(dmg, 0, WARHEAD_HE, NULL, true);
+		}
+
+		// If the harvester has cargo, set TarCom so MISSION_HARVEST's
+		// LOOKING state immediately routes to FINDHOME (its built-in
+		// "skip ore search" hack at UNIT.CPP:2929). Empty harvesters
+		// proceed normally through LOOKING -> ore -> HARVESTING.
+		if (u->Tiberium > 0) {
+			u->Assign_Target(u->As_Target());
+		}
+		u->Assign_Mission(MISSION_HARVEST);
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Rebalance -- Layered defense + economic sell-off.                            *
+ *                                                                                             *
+ *    Runs periodically for AI-controlled houses. Two behaviors:                               *
+ *                                                                                             *
+ *    1. Layered defense: when the base has expanded, interior (ZONE_CORE) defensive           *
+ *       buildings are obsolete relative to perimeter defenses. Sell the innermost defense     *
+ *       so the AI can redirect that money toward defenses on the new outer ring.              *
+ *                                                                                             *
+ *    2. Economic triage: if harvester count is critically low but we still have a refinery,   *
+ *       and money is also low, sell a redundant defense to fund a new harvester/units.        *
+ *=============================================================================================*/
+void HouseClass::AI_Rebalance(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+	if (CurBuildings < 5) return;   // base is too small to bother rebalancing
+
+	// Ordered weakest -> strongest. Pillbox before Turret keeps the Allied
+	// anti-armor option (Turret) around longer. Tesla coils are deliberately
+	// NOT in this list -- we never sell them; they're the Soviet AI's best
+	// defensive asset and selling one is almost always the wrong call.
+	static StructType const _sellable_defense[] = {
+		STRUCT_FLAME_TURRET, STRUCT_PILLBOX, STRUCT_CAMOPILLBOX,
+		STRUCT_TURRET, STRUCT_SAM, STRUCT_AAGUN
+	};
+
+	// ---- 1. Layered defense: sell redundant ZONE_CORE defenses ----
+	int perimeter_defense = 0;
+	for (ZoneType z = ZONE_NORTH; z < ZONE_COUNT; z++) {
+		perimeter_defense += ZoneInfo[z].AirDefense
+		                   + ZoneInfo[z].ArmorDefense
+		                   + ZoneInfo[z].InfantryDefense;
+	}
+	int avg_perimeter = perimeter_defense / (ZONE_COUNT - ZONE_NORTH);
+	int core_defense = ZoneInfo[ZONE_CORE].AirDefense
+	                 + ZoneInfo[ZONE_CORE].ArmorDefense
+	                 + ZoneInfo[ZONE_CORE].InfantryDefense;
+
+	if (core_defense > avg_perimeter && avg_perimeter > 0) {
+		for (int s = 0; s < ARRAY_SIZE(_sellable_defense); s++) {
+			BuildingClass * b = Find_Building(_sellable_defense[s], ZONE_CORE);
+			if (b != NULL) {
+				b->IsSurvivorless = true;   // no free infantry from sell
+				b->Sell_Back(1);
+				return;  // one sale per tick; revisit next cycle
+			}
+		}
+	}
+
+	// ---- 2. Economic triage: funds for harvesters/units ----
+	bool harvester_starved = (BQuantity[STRUCT_REFINERY] > 0 &&
+	                          UQuantity[UNIT_HARVESTER] < BQuantity[STRUCT_REFINERY]);
+	bool cash_starved = (Available_Money() < 1400);
+	bool cash_critical = (Available_Money() < 600);
+	// Tesla intentionally excluded -- it is not in _sellable_defense so
+	// including it here would over-count and cause false "over-defended".
+	int total_defenses = BQuantity[STRUCT_PILLBOX] + BQuantity[STRUCT_CAMOPILLBOX]
+	                   + BQuantity[STRUCT_TURRET]  + BQuantity[STRUCT_FLAME_TURRET]
+	                   + BQuantity[STRUCT_SAM]     + BQuantity[STRUCT_AAGUN];
+
+	// Any of the following triggers a weak-defense sell-off:
+	//   a) harvester starvation + general cash shortage (+ 3 defenses), or
+	//   b) critical cash shortage when we're clearly over-defended (+ 5), or
+	//   c) heavily over-defended base regardless of money (+ 10).
+	bool overbuilt = (total_defenses > 10);
+	bool economic_sell = (harvester_starved && cash_starved && total_defenses > 3)
+	                  || (cash_critical && total_defenses > 5)
+	                  || overbuilt;
+
+	if (economic_sell) {
+		// Prefer selling from the core first, then fall back to any zone.
+		for (int s = 0; s < ARRAY_SIZE(_sellable_defense); s++) {
+			BuildingClass * b = Find_Building(_sellable_defense[s], ZONE_CORE);
+			if (b != NULL) { b->IsSurvivorless = true; b->Sell_Back(1); return; }
+		}
+		for (int s = 0; s < ARRAY_SIZE(_sellable_defense); s++) {
+			BuildingClass * b = Find_Building(_sellable_defense[s]);
+			if (b != NULL) { b->IsSurvivorless = true; b->Sell_Back(1); return; }
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Attack_Prep -- Monitor force ratio vs. designated enemy and launch accordingly
+ *                                                                                             *
+ *    ATTACK_PREP_PROTOCOL:                                                                    *
+ *    - Compare our total combat force (units + infantry) to the Enemy house.                  *
+ *    - If we are at or above 115% of enemy force -> clear the Attack timer so the next tick   *
+ *      triggers a coordinated wave.                                                           *
+ *    - If we have been stuck below 80% of enemy force for 5+ minutes, launch anyway (we will  *
+ *      never catch up otherwise).                                                             *
+ *=============================================================================================*/
+/***********************************************************************************************
+ * HouseClass::AI_Squad_Up -- Pull lone idle infantry into squads of 5.                        *
+ *                                                                                             *
+ *    Loose idle infantry spread around the base are (a) useless defensively and (b) clog      *
+ *    harvester approach paths. This pass finds lone AI infantry (fewer than 4 friends within  *
+ *    3 cells) and orders them to move toward the densest nearby friendly infantry cluster     *
+ *    within 15 cells. Over a few ticks they collapse into squads which pull more infantry in. *
+ *    Only runs on infantry that are already in/near our base (Which_Zone != ZONE_NONE) so     *
+ *    attacking units aren't recalled.                                                         *
+ *=============================================================================================*/
+void HouseClass::AI_Squad_Up(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+
+	int const COHESION  = CELL_LEPTON_W * 3;
+	int const SEARCH    = CELL_LEPTON_W * 15;
+	int const SQUAD_TGT = 4;   // 4 friends + self = 5-squad
+
+	for (int i1 = 0; i1 < Infantry.Count(); i1++) {
+		InfantryClass * a = Infantry.Ptr(i1);
+		if (a == NULL || a->IsInLimbo || (HouseClass *)a->House != this || a->Strength <= 0) continue;
+		if (!a->Is_Weapon_Equipped()) continue;
+		if (Target_Legal(a->NavCom) || Target_Legal(a->TarCom)) continue;
+		if (a->Mission != MISSION_GUARD && a->Mission != MISSION_GUARD_AREA) continue;
+		if (Which_Zone(a) == ZONE_NONE) continue;   // stay out of attacking squads' way
+
+		COORDINATE acoord = a->Center_Coord();
+
+		// Count friends already near us.
+		int nearby = 0;
+		for (int j = 0; j < Infantry.Count(); j++) {
+			if (j == i1) continue;
+			InfantryClass const * b = Infantry.Ptr(j);
+			if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+			if (::Distance(acoord, b->Center_Coord()) < COHESION) {
+				nearby++;
+				if (nearby >= SQUAD_TGT) break;
+			}
+		}
+		if (nearby >= SQUAD_TGT) continue;   // already in a squad
+
+		// Find densest friendly-infantry cluster within SEARCH. Prefer
+		// clusters that are NOT in ZONE_CORE so the squad forms on the
+		// perimeter (stops conflict with the geofence in Super_Unstick).
+		COORDINATE best_center = 0;
+		int best_count = 0;
+		bool best_is_perimeter = false;
+		for (int c = 0; c < Infantry.Count(); c++) {
+			if (c == i1) continue;
+			InfantryClass const * centerman = Infantry.Ptr(c);
+			if (centerman == NULL || centerman->IsInLimbo ||
+			    (HouseClass *)centerman->House != this || centerman->Strength <= 0) continue;
+			COORDINATE ccoord = centerman->Center_Coord();
+			if (::Distance(acoord, ccoord) > SEARCH) continue;
+
+			int count = 1;
+			for (int k = 0; k < Infantry.Count(); k++) {
+				if (k == c || k == i1) continue;
+				InfantryClass const * nb = Infantry.Ptr(k);
+				if (nb == NULL || nb->IsInLimbo ||
+				    (HouseClass *)nb->House != this || nb->Strength <= 0) continue;
+				if (::Distance(ccoord, nb->Center_Coord()) < COHESION) count++;
+			}
+			bool perimeter = (Which_Zone(ccoord) != ZONE_CORE && Which_Zone(ccoord) != ZONE_NONE);
+
+			// Prefer perimeter clusters even if they're a bit smaller:
+			// a perimeter cluster wins over an interior one unless the
+			// interior one has 3+ more members.
+			bool take = false;
+			if (best_center == 0) take = true;
+			else if (perimeter && !best_is_perimeter) take = true;
+			else if (perimeter == best_is_perimeter && count > best_count) take = true;
+			else if (!perimeter && best_is_perimeter && count > best_count + 3) take = true;
+
+			if (take) {
+				best_count = count;
+				best_center = ccoord;
+				best_is_perimeter = perimeter;
+			}
+		}
+
+		CELL dest = 0;
+		if (best_count >= 2 && best_center != 0) {
+			dest = Coord_Cell(best_center);
+		} else {
+			// No usable cluster -- seed a new squad on the perimeter.
+			dest = Where_To_Go(a);
+		}
+
+		if (dest != 0) {
+			a->Assign_Mission(MISSION_MOVE);
+			a->Assign_Destination(::As_Target(dest));
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Demo_Trucks -- Suicide-run any owned demo trucks at enemy HVTs.              *
+ *                                                                                             *
+ *    Demo trucks are worthless idling in base. This pass grabs any AI-owned DEMOTRUCK that    *
+ *    is not already locked onto an enemy building and gives it a kamikaze assignment against  *
+ *    whatever Choose_Strategic_Target considers the best HVT. Because we assign a specific    *
+ *    building target up front, Greatest_Threat is never consulted -- so demo trucks cannot    *
+ *    wander off to chase harvesters or infantry.                                              *
+ *=============================================================================================*/
+void HouseClass::AI_Demo_Trucks(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+
+	TARGET strategic = TARGET_NONE;
+
+	for (int ui = 0; ui < Units.Count(); ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo || (HouseClass *)u->House != this || u->Strength <= 0) continue;
+		if (*u != UNIT_DEMOTRUCK) continue;
+
+		// If already targeting an enemy building, leave it be.
+		if (Is_Target_Building(u->TarCom)) continue;
+
+		// Lazy-compute the target once per pass.
+		if (!Target_Legal(strategic)) {
+			strategic = Choose_Strategic_Target();
+			if (!Target_Legal(strategic)) return;
+		}
+
+		u->Assign_Target(strategic);
+		u->Assign_Destination(strategic);
+		u->Assign_Mission(MISSION_ATTACK);
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Recovery -- Sell high-tech / defense to recover after losing all refineries. *
+ *                                                                                             *
+ *    Triggered when we have zero refineries AND can't afford to build a new one. Sells one    *
+ *    building per tick in this order: superweapons -> tech -> gap -> helipad/airstrip ->      *
+ *    repair depot -> defenses (weakest first) -> random sellable. Stops as soon as we have    *
+ *    enough cash for a refinery.                                                              *
+ *=============================================================================================*/
+void HouseClass::AI_Recovery(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+	if (BQuantity[STRUCT_CONST] == 0) return;       // can't build anything anyway; let COLLAPSE handle
+
+	bool no_refinery   = (BQuantity[STRUCT_REFINERY] == 0);
+	bool no_harvester  = (UQuantity[UNIT_HARVESTER] == 0);
+	bool no_war_factory = (BQuantity[STRUCT_WEAP] == 0);
+
+	// Healthy economy -> nothing to recover.
+	if (!no_refinery && !no_harvester) return;
+
+	// Cash threshold per blocker (in priority order):
+	//   no refinery     -> need ~2000 (spawns free harvester on completion)
+	//   no harvester    -> need ~1400 (harvester from war factory)
+	//   no war factory  -> need ~2000 (need WF before harvester can be built)
+	int needed = no_refinery ? 2000 : (no_war_factory ? 2000 : 1400);
+	if (Available_Money() >= needed) {
+		// We have the money. Queue what's actually missing.
+		if (no_refinery) {
+			BuildingTypeClass const * rb = &BuildingTypeClass::As_Reference(STRUCT_REFINERY);
+			if (Can_Build(rb, ActLike)) BuildStructure = STRUCT_REFINERY;
+		} else if (no_war_factory) {
+			BuildingTypeClass const * wb = &BuildingTypeClass::As_Reference(STRUCT_WEAP);
+			if (Can_Build(wb, ActLike)) BuildStructure = STRUCT_WEAP;
+		} else if (no_harvester) {
+			// Have WF + refinery, just need a harvester. Force-queue it.
+			UnitTypeClass const * hb = &UnitTypeClass::As_Reference(UNIT_HARVESTER);
+			if (Can_Build(hb, ActLike)) BuildUnit = UNIT_HARVESTER;
+		}
+		return;
+	}
+
+	// CRITICAL state. Cancel any in-progress structure so we stop
+	// burning cash on something we can't afford to finish.
+	Abandon_Production(RTTI_BUILDINGTYPE);
+
+	// Sell priority ladder -- highest value tech first, then everything
+	// else except the last-line essentials (CY + power).
+	static StructType const _recovery_order[] = {
+		STRUCT_IRON_CURTAIN, STRUCT_CHRONOSPHERE, STRUCT_MSLO,
+		STRUCT_ADVANCED_TECH, STRUCT_SOVIET_TECH,
+		STRUCT_GAP, STRUCT_FORWARD_COM, STRUCT_RADAR,
+		STRUCT_HELIPAD, STRUCT_AIRSTRIP, STRUCT_HOSPITAL,
+		STRUCT_REPAIR, STRUCT_SUB_PEN, STRUCT_SHIP_YARD,
+		STRUCT_KENNEL, STRUCT_STORAGE,
+		STRUCT_FLAME_TURRET, STRUCT_PILLBOX, STRUCT_CAMOPILLBOX,
+		STRUCT_TURRET, STRUCT_SAM, STRUCT_AAGUN, STRUCT_TESLA,
+		STRUCT_BARRACKS, STRUCT_TENT, STRUCT_WEAP
+	};
+
+	// Sell up to 4 buildings per call. Sell_Back is deferred (building
+	// enters sell animation, BQuantity decrements later), so the same
+	// building can be returned by Find_Building multiple times within
+	// this tick. Track last_sold to skip re-selling the same instance.
+	int sold = 0;
+	int const MAX_SELLS = 4;
+	BuildingClass * last_sold = NULL;
+	for (int s = 0; s < ARRAY_SIZE(_recovery_order) && sold < MAX_SELLS; s++) {
+		BuildingClass * b = Find_Building(_recovery_order[s]);
+		if (b == NULL || b == last_sold) continue;
+		b->IsSurvivorless = true;
+		b->Sell_Back(1);
+		last_sold = b;
+		sold++;
+		if (Available_Money() >= needed) return;
+	}
+
+	// Still nothing? Sell anything left except CY, power, and refineries.
+	for (int i = 0; i < Buildings.Count() && sold < MAX_SELLS; i++) {
+		BuildingClass * b = Buildings.Ptr(i);
+		if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+		StructType st = *b;
+		if (st == STRUCT_CONST) continue;
+		if (st == STRUCT_POWER || st == STRUCT_ADVANCED_POWER) continue;
+		if (st == STRUCT_REFINERY) continue;          // protected on this pass
+		b->IsSurvivorless = true;
+		b->Sell_Back(1);
+		sold++;
+		if (Available_Money() >= needed) return;
+	}
+
+	// LAST RESORT: still under threshold AND no refinery exists or the
+	// only economy structure is a non-functional refinery (no harvester +
+	// no WF to build one). Sell down to a single refinery to fund the
+	// rebuild. Otherwise the house just sits there starving.
+	if (sold < MAX_SELLS && no_harvester && no_war_factory && BQuantity[STRUCT_REFINERY] > 1) {
+		for (int i = 0; i < Buildings.Count() && sold < MAX_SELLS && BQuantity[STRUCT_REFINERY] > 1; i++) {
+			BuildingClass * b = Buildings.Ptr(i);
+			if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+			if (*b != STRUCT_REFINERY) continue;
+			b->IsSurvivorless = true;
+			b->Sell_Back(1);
+			sold++;
+			if (Available_Money() >= needed) return;
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Recall_Scarce_Units -- Hold army at base when units are low.                    *
+ *                                                                                             *
+ *    Don't-chase protocol. When the AI's combat-vehicle count drops below a scarcity          *
+ *    threshold (15), pull every unit back to the base core. Stops the AI from dribbling       *
+ *    survivors out to chase a retreating raid — instead they garrison until reinforcements    *
+ *    arrive. Fires every ~4 seconds; skips chronotanks (they can teleport, don't need recall) *
+ *    and harvesters (they have their own watchdog).                                           *
+ *=============================================================================================*/
+void HouseClass::Recall_Scarce_Units(void)
+{
+	if (IsHuman) return;
+
+	// If the LLM authorized an attack, do NOT recall. The whole point
+	// of the push is committing the army — pulling back mid-fight is
+	// exactly the "attack and retreat" behavior the player keeps seeing.
+	LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+	if (adv.AttackNow && adv.ReceivedTickMs != 0 &&
+	    (GetTickCount() - adv.ReceivedTickMs) < 45000) {
+		return;
+	}
+
+	int armor = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER] - (int)UQuantity[UNIT_MCV];
+	int const SCARCITY_THRESHOLD = 8;
+	if (armor >= SCARCITY_THRESHOLD) return;
+
+	if (Center == 0) return;   // no base center -> nothing to recall to
+	CELL base_cell = Coord_Cell(Center);
+	TARGET base_target = ::As_Target(base_cell);
+
+	for (int ui = 0; ui < Units.Count(); ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (u->Strength <= 0) continue;
+		if (*u == UNIT_HARVESTER || *u == UNIT_MCV) continue;
+#ifdef FIXIT_CSII
+		if (*u == UNIT_CHRONOTANK) continue;  // chronos recall themselves
+#endif
+
+		// Already close to the base core? Let them guard.
+		CELL ucell = Coord_Cell(u->Coord);
+		int dx = Cell_X(ucell) - Cell_X(base_cell);
+		int dy = Cell_Y(ucell) - Cell_Y(base_cell);
+		int d2 = dx*dx + dy*dy;
+		if (d2 <= 100) {   // within ~10 cells
+			// Nearby already — downgrade to area-guard if currently
+			// pursuing something (abandon chase).
+			if (u->Mission == MISSION_HUNT || u->Mission == MISSION_ATTACK) {
+				u->Assign_Target(TARGET_NONE);
+				u->Assign_Mission(MISSION_GUARD_AREA);
+			}
+			continue;
+		}
+
+		// Far from base — recall. Abandon any chase, walk home.
+		u->Assign_Target(TARGET_NONE);
+		u->Assign_Destination(base_target);
+		u->Assign_Mission(MISSION_MOVE);
+	}
+
+	for (int ii = 0; ii < Infantry.Count(); ii++) {
+		InfantryClass * inf = Infantry.Ptr(ii);
+		if (inf == NULL || inf->IsInLimbo) continue;
+		if ((HouseClass *)inf->House != this) continue;
+		if (inf->Strength <= 0) continue;
+		// Skip Tanya + specialists — they have their own protocols.
+		if (*inf == INFANTRY_TANYA || *inf == INFANTRY_RENOVATOR ||
+		    *inf == INFANTRY_SPY   || *inf == INFANTRY_THIEF ||
+		    *inf == INFANTRY_MEDIC) continue;
+#ifdef FIXIT_CSII
+		if (*inf == INFANTRY_MECHANIC) continue;
+#endif
+		CELL icell = Coord_Cell(inf->Coord);
+		int dx = Cell_X(icell) - Cell_X(base_cell);
+		int dy = Cell_Y(icell) - Cell_Y(base_cell);
+		int d2 = dx*dx + dy*dy;
+		if (d2 <= 100) {
+			if (inf->Mission == MISSION_HUNT || inf->Mission == MISSION_ATTACK) {
+				inf->Assign_Target(TARGET_NONE);
+				inf->Assign_Mission(MISSION_GUARD_AREA);
+			}
+			continue;
+		}
+		inf->Assign_Target(TARGET_NONE);
+		inf->Assign_Destination(base_target);
+		inf->Assign_Mission(MISSION_MOVE);
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Execute_Chrono_Raid -- teleport 2-3 chrono tanks onto an enemy HVT.               *
+ *                                                                                               *
+ *    LLM-triggered surgical raid. Finds up to 3 idle/guard chrono tanks owned by this house,    *
+ *    teleports them to ring positions around the target cell, and sets MISSION_HUNT with the     *
+ *    target as ArchiveTarget. No rally phase — direct delivery. After firing, chronos will       *
+ *    re-scan via Snap_To_Nearby_HVT or be recalled by Recall_Scarce_Units.                      *
+ *=============================================================================================*/
+bool HouseClass::Execute_Chrono_Raid(TARGET target)
+{
+#ifdef FIXIT_CSII
+	if (!Target_Legal(target)) return false;
+
+	COORDINATE tcoord = ::As_Coord(target);
+	CELL tcell = Coord_Cell(tcoord);
+	int const MAX_CHRONOS = 3;
+	int sent = 0;
+
+	static int const RING_DX[8] = { 0, 2, 2, 2, 0,-2,-2,-2};
+	static int const RING_DY[8] = {-2,-2, 0, 2, 2, 2, 0,-2};
+
+	for (int ui = 0; ui < Units.Count() && sent < MAX_CHRONOS; ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (*u != UNIT_CHRONOTANK) continue;
+
+		int slot = sent % 8;
+		int ox = Cell_X(tcell) + RING_DX[slot];
+		int oy = Cell_Y(tcell) + RING_DY[slot];
+		CELL landing = XY_Cell(ox, oy);
+		CELL safe = Map.Nearby_Location(landing, SPEED_WHEEL, -1, MZONE_NORMAL, false);
+		if (safe == 0) safe = tcell;
+
+		u->Teleport_To(safe);
+		Sound_Effect(VOC_CHRONO, u->Coord);
+		u->Assign_Target(target);
+		u->ArchiveTarget = target;
+		u->Assign_Mission(MISSION_HUNT);
+		sent++;
+	}
+
+	if (sent > 0) {
+		LLMAdvisor_Log("RAID_CHRONO h=%d sent=%d target_cell=%d", ID, sent, (int)tcell);
+	}
+	return sent > 0;
+#else
+	return false;
+#endif
+}
+
+/***********************************************************************************************
+ * HouseClass::Execute_Engineer_Raid -- APC + engineers capture an enemy building.                *
+ *                                                                                               *
+ *    LLM-triggered capture raid. Finds an available APC and loads up to 3 engineers, then       *
+ *    sends the APC directly toward the target building. When the APC arrives it auto-unloads    *
+ *    and the engineers will capture on contact (engine MISSION_CAPTURE handles the rest).        *
+ *=============================================================================================*/
+bool HouseClass::Execute_Engineer_Raid(TARGET target)
+{
+	if (!Target_Legal(target)) return false;
+
+	// Find the first available APC.
+	UnitClass * apc = NULL;
+	for (int ui = 0; ui < Units.Count(); ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (*u != UNIT_APC) continue;
+		if (u->Is_Something_Attached()) continue;  // already full
+		apc = u;
+		break;
+	}
+	if (apc == NULL) return false;
+
+	// Load up to 3 engineers into the APC.
+	int loaded = 0;
+	for (int ii = 0; ii < Infantry.Count() && loaded < 3; ii++) {
+		InfantryClass * inf = Infantry.Ptr(ii);
+		if (inf == NULL || inf->IsInLimbo || inf->Strength <= 0) continue;
+		if ((HouseClass *)inf->House != this) continue;
+		if (*inf != INFANTRY_RENOVATOR) continue;
+		// Only pick idle/guard engineers, not ones already on a mission.
+		if (inf->Mission != MISSION_GUARD && inf->Mission != MISSION_GUARD_AREA &&
+		    inf->Mission != MISSION_NONE) continue;
+
+		inf->Assign_Target(TARGET_NONE);
+		inf->Assign_Destination(apc->As_Target());
+		inf->Assign_Mission(MISSION_ENTER);
+		loaded++;
+	}
+	if (loaded == 0) return false;
+
+	// Send the APC toward the target building. MISSION_UNLOAD near the
+	// target will spill the engineers; they auto-MISSION_CAPTURE on the
+	// nearest enemy building.
+	apc->Assign_Target(TARGET_NONE);
+	apc->ArchiveTarget = target;
+	apc->Assign_Destination(target);
+	apc->Assign_Mission(MISSION_HUNT);
+
+	LLMAdvisor_Log("RAID_ENGINEER h=%d engineers=%d target_cell=%d",
+		ID, loaded, (int)Coord_Cell(::As_Coord(target)));
+	return true;
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Snap_To_Nearby_HVT -- chain attacks without waiting for the next wave.            *
+ *                                                                                               *
+ *    After an attack wave destroys its HVT, units sitting inside enemy territory fall idle      *
+ *    because Mission_Hunt's ring scan has a tight radius (~6 cells for most vehicles). The      *
+ *    next attack wave would re-rally them, but cadence is ~60s — so they stand around in the    *
+ *    enemy base waiting while the target repairs. This sweep closes the gap: every ~2s, any     *
+ *    AI unit in MISSION_HUNT with no TarCom and a dead ArchiveTarget gets auto-retargeted to    *
+ *    the nearest enemy HVT within 15 cells. Priority ladder matches Choose_Strategic_Target:    *
+ *    CY / superweapons / tech > war factory / refinery / airstrip / helipad > everything else.  *
+ *=============================================================================================*/
+void HouseClass::Snap_To_Nearby_HVT(void)
+{
+	if (IsHuman) return;
+
+	int const SNAP_RADIUS_CELLS = 15;
+	int const SNAP_RADIUS_SQ    = SNAP_RADIUS_CELLS * SNAP_RADIUS_CELLS;
+
+	// Priority for chaining through nearby buildings.
+	auto hvt_priority = [](StructType s) -> int {
+		switch (s) {
+			case STRUCT_CONST:          return 10;
+			case STRUCT_MSLO:           return 9;
+			case STRUCT_CHRONOSPHERE:   return 9;
+			case STRUCT_IRON_CURTAIN:   return 9;
+			case STRUCT_ADVANCED_TECH:  return 8;
+			case STRUCT_SOVIET_TECH:    return 8;
+			case STRUCT_WEAP:           return 7;
+			case STRUCT_AIRSTRIP:       return 7;
+			case STRUCT_HELIPAD:        return 7;
+			case STRUCT_REFINERY:       return 6;
+			case STRUCT_ADVANCED_POWER: return 5;
+			case STRUCT_POWER:          return 5;
+			case STRUCT_BARRACKS:       return 4;
+			case STRUCT_TENT:           return 4;
+			case STRUCT_RADAR:          return 4;
+			case STRUCT_TESLA:          return 3;
+			case STRUCT_TURRET:         return 2;
+			case STRUCT_PILLBOX:        return 2;
+			case STRUCT_CAMOPILLBOX:    return 2;
+			case STRUCT_FLAME_TURRET:   return 2;
+			case STRUCT_SAM:            return 2;
+			case STRUCT_AAGUN:          return 2;
+			default:                    return 1;
+		}
+	};
+
+	for (int ui = 0; ui < Units.Count(); ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (u->Strength <= 0) continue;
+		if (*u == UNIT_HARVESTER || *u == UNIT_MCV) continue;
+		// Only snap units that are in HUNT/ATTACK and genuinely without a
+		// live target. Don't rip units off of a real engagement.
+		if (u->Mission != MISSION_HUNT && u->Mission != MISSION_ATTACK) continue;
+		if (u->TarCom != TARGET_NONE) continue;
+
+		CELL ucell = Coord_Cell(u->Coord);
+		BuildingClass * best = NULL;
+		int best_score = -1;
+		for (int bi = 0; bi < Buildings.Count(); bi++) {
+			BuildingClass * b = Buildings.Ptr(bi);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			if ((HouseClass *)b->House == this) continue;
+			if ((HouseClass *)b->House != NULL && Is_Ally(b->House)) continue;
+			int dx = Cell_X(Coord_Cell(b->Coord)) - Cell_X(ucell);
+			int dy = Cell_Y(Coord_Cell(b->Coord)) - Cell_Y(ucell);
+			int dsq = dx*dx + dy*dy;
+			if (dsq > SNAP_RADIUS_SQ) continue;
+
+			// Score: priority * 100 - distance. Closer + higher-tier wins.
+			int score = hvt_priority(*b->Class) * 100 - dsq;
+			if (score > best_score) {
+				best_score = score;
+				best = b;
+			}
+		}
+		if (best != NULL) {
+			TARGET tgt = best->As_Target();
+			u->Assign_Target(tgt);
+			u->ArchiveTarget = tgt;
+			u->Assign_Destination(tgt);
+			u->Assign_Mission(MISSION_HUNT);
+		}
+	}
+
+	for (int ii = 0; ii < Infantry.Count(); ii++) {
+		InfantryClass * inf = Infantry.Ptr(ii);
+		if (inf == NULL || inf->IsInLimbo) continue;
+		if ((HouseClass *)inf->House != this) continue;
+		if (inf->Strength <= 0) continue;
+		if (*inf == INFANTRY_MEDIC || *inf == INFANTRY_RENOVATOR) continue;
+#ifdef FIXIT_CSII
+		if (*inf == INFANTRY_MECHANIC) continue;
+#endif
+		if (inf->Mission != MISSION_HUNT && inf->Mission != MISSION_ATTACK) continue;
+		if (inf->TarCom != TARGET_NONE) continue;
+
+		CELL icell = Coord_Cell(inf->Coord);
+		BuildingClass * best = NULL;
+		int best_score = -1;
+		for (int bi = 0; bi < Buildings.Count(); bi++) {
+			BuildingClass * b = Buildings.Ptr(bi);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			if ((HouseClass *)b->House == this) continue;
+			if ((HouseClass *)b->House != NULL && Is_Ally(b->House)) continue;
+			int dx = Cell_X(Coord_Cell(b->Coord)) - Cell_X(icell);
+			int dy = Cell_Y(Coord_Cell(b->Coord)) - Cell_Y(icell);
+			int dsq = dx*dx + dy*dy;
+			if (dsq > SNAP_RADIUS_SQ) continue;
+			int score = hvt_priority(*b->Class) * 100 - dsq;
+			if (score > best_score) {
+				best_score = score;
+				best = b;
+			}
+		}
+		if (best != NULL) {
+			TARGET tgt = best->As_Target();
+			inf->Assign_Target(tgt);
+			inf->ArchiveTarget = tgt;
+			inf->Assign_Destination(tgt);
+			inf->Assign_Mission(MISSION_HUNT);
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Update_Stuck_Tracking -- refresh per-unit stuck counters.                         *
+ *    Runs every ~1s. If a unit's Coord matches what we saw last tick AND it has a NavCom or     *
+ *    TarCom (i.e. actively trying to do something), bump StuckSinceFrame forward. If the Coord  *
+ *    changed, reset the counter. Stuck if Frame - StuckSinceFrame > 900 (~30s).                 *
+ *=============================================================================================*/
+void HouseClass::Update_Stuck_Tracking(void)
+{
+	if (IsHuman) return;
+
+	for (int ui = 0; ui < Units.Count(); ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (u->Strength <= 0) continue;
+		if (u->Coord != u->LastSeenCoord) {
+			u->LastSeenCoord    = u->Coord;
+			u->StuckSinceFrame  = Frame;
+			continue;
+		}
+		// Coord unchanged. If the unit is idle (no nav, no target), it's not
+		// stuck — just guarding. Only count as stuck when it has somewhere
+		// to go or someone to hit.
+		if (u->NavCom == TARGET_NONE && u->TarCom == TARGET_NONE) {
+			u->StuckSinceFrame = Frame;
+		}
+	}
+
+	for (int ii = 0; ii < Infantry.Count(); ii++) {
+		InfantryClass * inf = Infantry.Ptr(ii);
+		if (inf == NULL || inf->IsInLimbo) continue;
+		if ((HouseClass *)inf->House != this) continue;
+		if (inf->Strength <= 0) continue;
+		if (inf->Coord != inf->LastSeenCoord) {
+			inf->LastSeenCoord   = inf->Coord;
+			inf->StuckSinceFrame = Frame;
+			continue;
+		}
+		if (inf->NavCom == TARGET_NONE && inf->TarCom == TARGET_NONE) {
+			inf->StuckSinceFrame = Frame;
+		}
+	}
+}
+
+/***********************************************************************************************
+ * HouseClass::Collect_Stuck_Units -- fill caller's array with cells of stuck units.             *
+ *    A unit counts as stuck when its StuckSinceFrame is at least 900 frames (~30s) in the past. *
+ *    Returns the number of entries filled. Used by the LLM snapshot builder to publish a short  *
+ *    list the advisor can intervene on.                                                         *
+ *=============================================================================================*/
+int HouseClass::Collect_Stuck_Units(CELL * out_cells, int * out_types, int max) const
+{
+	int count = 0;
+	unsigned long const threshold = 900;   // 30 seconds
+
+	for (int ui = 0; ui < Units.Count() && count < max; ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (u->Strength <= 0) continue;
+		if (u->StuckSinceFrame == 0) continue;
+		if ((unsigned long)Frame - u->StuckSinceFrame < threshold) continue;
+		out_cells[count] = Coord_Cell(u->Coord);
+		out_types[count] = (int)(*u);
+		count++;
+	}
+	for (int ii = 0; ii < Infantry.Count() && count < max; ii++) {
+		InfantryClass * inf = Infantry.Ptr(ii);
+		if (inf == NULL || inf->IsInLimbo) continue;
+		if ((HouseClass *)inf->House != this) continue;
+		if (inf->Strength <= 0) continue;
+		if (inf->StuckSinceFrame == 0) continue;
+		if ((unsigned long)Frame - inf->StuckSinceFrame < threshold) continue;
+		out_cells[count] = Coord_Cell(inf->Coord);
+		// Encode infantry with a high bit so caller can distinguish from unit types.
+		out_types[count] = 0x10000 | (int)(*inf);
+		count++;
+	}
+	return count;
+}
+
+/***********************************************************************************************
+ * HouseClass::Apply_Stuck_Actions -- consume LLM-assigned per-unit unstick orders.              *
+ *    For each slot the advisor filled, locate the owned unit sitting on that cell and apply     *
+ *    the chosen action. Matches by cell so the ref string "s<cell>" is all we need.             *
+ *=============================================================================================*/
+void HouseClass::Apply_Stuck_Actions(void)
+{
+	if (IsHuman) return;
+	LLMAdvice adv = LLMAdvisor_Snapshot_Advice(ID);
+	if (adv.StuckActionCount <= 0) return;
+
+	for (int s = 0; s < adv.StuckActionCount; s++) {
+		CELL target_cell = (CELL)adv.StuckActions[s].Cell;
+		LLMAdvice::StuckActionType action = adv.StuckActions[s].Action;
+		if (action == LLMAdvice::STUCK_ACTION_NONE) continue;
+
+		// Find owned Foot at this cell.
+		FootClass * foot = NULL;
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * u = Units.Ptr(ui);
+			if (u == NULL || u->IsInLimbo) continue;
+			if ((HouseClass *)u->House != this) continue;
+			if (Coord_Cell(u->Coord) == target_cell) { foot = u; break; }
+		}
+		if (foot == NULL) {
+			for (int ii = 0; ii < Infantry.Count(); ii++) {
+				InfantryClass * inf = Infantry.Ptr(ii);
+				if (inf == NULL || inf->IsInLimbo) continue;
+				if ((HouseClass *)inf->House != this) continue;
+				if (Coord_Cell(inf->Coord) == target_cell) { foot = inf; break; }
+			}
+		}
+		if (foot == NULL) continue;
+
+		switch (action) {
+			case LLMAdvice::STUCK_ACTION_SCATTER: {
+				for (int tries = 0; tries < 12; tries++) {
+					int ox = (IRandom(0, 12) - 6);
+					int oy = (IRandom(0, 12) - 6);
+					if (ox == 0 && oy == 0) continue;
+					CELL dst = XY_Cell(Cell_X(target_cell) + ox, Cell_Y(target_cell) + oy);
+					if (foot->Can_Enter_Cell(dst) <= MOVE_CLOAK) {
+						foot->Assign_Target(TARGET_NONE);
+						foot->Assign_Destination(::As_Target(dst));
+						foot->Assign_Mission(MISSION_MOVE);
+						break;
+					}
+				}
+				break;
+			}
+			case LLMAdvice::STUCK_ACTION_RECALL: {
+				if (Center != 0) {
+					foot->Assign_Target(TARGET_NONE);
+					foot->Assign_Destination(::As_Target(Coord_Cell(Center)));
+					foot->Assign_Mission(MISSION_MOVE);
+				}
+				break;
+			}
+			case LLMAdvice::STUCK_ACTION_ABANDON: {
+				// Safer than delete: kill via damage so the engine's
+				// normal detach/cleanup path runs (TeamClass, Radio,
+				// Target refs all cleared). delete foot skipped those
+				// and left dangling pointers.
+				int damage = foot->Strength + 1000;
+				foot->Take_Damage(damage, 0, WARHEAD_HE, NULL, true);
+				break;
+			}
+			case LLMAdvice::STUCK_ACTION_TELEPORT: {
+				if (Center != 0) {
+					CELL home = Coord_Cell(Center);
+					for (int r = 1; r < 20; r++) {
+						for (int dy = -r; dy <= r; dy++) {
+							for (int dx = -r; dx <= r; dx++) {
+								if (abs(dx) != r && abs(dy) != r) continue;
+								CELL dst = XY_Cell(Cell_X(home)+dx, Cell_Y(home)+dy);
+								if (foot->Can_Enter_Cell(dst) <= MOVE_CLOAK) {
+									foot->Mark(MARK_UP);
+									foot->Limbo();
+									foot->Unlimbo(Cell_Coord(dst));
+									goto teleport_done;
+								}
+							}
+						}
+					}
+					teleport_done: ;
+				}
+				break;
+			}
+			default: break;
+		}
+
+		// Reset stuck counter so it doesn't re-trigger immediately.
+		foot->LastSeenCoord   = foot->Coord;
+		foot->StuckSinceFrame = Frame;
+	}
+
+	// Drain: clear the action count in our local snapshot so we don't re-apply.
+	// (The advisor will overwrite on next cycle.)
+	LLMAdvisor_Clear_Stuck_Actions(ID);
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Execute_Staging -- Gather combat units at rally for a coordinated push.           *
+ *                                                                                               *
+ *    When the LLM picks STAGE_ATTACK, we send every combat unit toward a rally cell (midpoint   *
+ *    between our Center and the enemy's Center) and hold them with MISSION_GUARD_AREA. Once     *
+ *    60%+ of dispatched units are within 5 cells of rally, auto-promote advice to              *
+ *    PUSH_BUILDING so the main wave dispatcher takes over and commits the attack.               *
+ *    Solves the "trickle attack" problem where fast units reach the enemy 2 min before slow     *
+ *    ones and get killed piecemeal.                                                             *
+ *=============================================================================================*/
+void HouseClass::Execute_Staging(void)
+{
+	if (IsHuman) return;
+	if (Center == 0) return;
+
+	// Pick a rally midpoint between our Center and Enemy's Center.
+	HouseClass * enemy = (Enemy != HOUSE_NONE) ? HouseClass::As_Pointer(Enemy) : NULL;
+	if (enemy == NULL || enemy->Center == 0) return;
+
+	int cx = Cell_X(Coord_Cell(Center));
+	int cy = Cell_Y(Coord_Cell(Center));
+	int ex = Cell_X(Coord_Cell(enemy->Center));
+	int ey = Cell_Y(Coord_Cell(enemy->Center));
+	int rx = (cx + ex) / 2;
+	int ry = (cy + ey) / 2;
+
+	CELL rally_cell = XY_Cell(rx, ry);
+	if (rally_cell <= 0 || rally_cell >= MAP_CELL_TOTAL) return;
+	// Snap to passable terrain so slow units can actually reach it.
+	CELL safe = Map.Nearby_Location(rally_cell, SPEED_WHEEL, -1, MZONE_NORMAL, false);
+	if (safe != 0) rally_cell = safe;
+
+	TARGET rally_target = ::As_Target(rally_cell);
+
+	// Send every combat unit to rally. Keep them GUARD_AREA on arrival
+	// so they fight intruders but don't chase into the enemy base alone.
+	int total = 0, arrived = 0;
+	int const ARRIVAL_RADIUS_SQ = 25;  // 5 cells
+
+	for (int ui = 0; ui < Units.Count(); ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (*u == UNIT_HARVESTER || *u == UNIT_MCV) continue;
+		total++;
+
+		CELL ucell = Coord_Cell(u->Coord);
+		int dx = Cell_X(ucell) - Cell_X(rally_cell);
+		int dy = Cell_Y(ucell) - Cell_Y(rally_cell);
+		int dsq = dx*dx + dy*dy;
+		if (dsq <= ARRIVAL_RADIUS_SQ) {
+			// Already at rally — hold here.
+			arrived++;
+			if (u->Mission != MISSION_GUARD_AREA && u->Mission != MISSION_ATTACK) {
+				u->Assign_Mission(MISSION_GUARD_AREA);
+			}
+		} else {
+			// Move to rally.
+			u->ArchiveTarget = rally_target;
+			u->Assign_Destination(rally_target);
+			u->Assign_Target(TARGET_NONE);
+			u->Assign_Mission(MISSION_MOVE);
+		}
+	}
+
+	// Auto-promote to PUSH_BUILDING when critical mass has arrived.
+	// 60%+ of combat units at rally AND >=8 total dispatched means
+	// the wave is ready to commit.
+	if (total >= 8 && arrived * 5 >= total * 3) {  // 3/5 = 60%
+		LLMAdvisor_Log("STAGE_READY h=%d arrived=%d/%d — promoting to PUSH_BUILDING",
+			ID, arrived, total);
+		LLMAdvisor_Force_Push(this->ID);
+		Attack = 0;  // so Check_Attack fires URGENCY_CRITICAL next tick
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Apply_Tactical_Orders -- Per-role LLM dispatch within a wave.                     *
+ *                                                                                               *
+ *    Takes the LLM's tactical_orders array ("nearest V2, attack nearest TURRET") and resolves   *
+ *    each to a specific owned unit + enemy target. Assigns MISSION_HUNT with the enemy as       *
+ *    Target + Destination + ArchiveTarget. One order per order-entry per cycle.                 *
+ *    Lets the model differentiate roles (V2s on defenses, tanks on CY, helis on harvesters)    *
+ *    without needing per-unit refs in the snapshot.                                             *
+ *=============================================================================================*/
+void HouseClass::Apply_Tactical_Orders(void)
+{
+	if (IsHuman) return;
+	LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+	if (adv.TacticalOrderCount <= 0) return;
+	if (Center == 0) return;
+
+	for (int oi = 0; oi < adv.TacticalOrderCount; oi++) {
+		LLMAdvice::TacticalOrder const & o = adv.TacticalOrders[oi];
+		if (o.Action == LLMAdvice::TACTIC_NONE) continue;
+		if (o.UnitRole == UNIT_NONE) continue;
+
+		// Find nearest own-unit of UnitRole.
+		UnitClass * executor = NULL;
+		int exec_best = 0x7FFFFFFF;
+		int cx = Cell_X(Coord_Cell(Center));
+		int cy = Cell_Y(Coord_Cell(Center));
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * u = Units.Ptr(ui);
+			if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+			if ((HouseClass *)u->House != this) continue;
+			if (*u != o.UnitRole) continue;
+			int dx = Cell_X(Coord_Cell(u->Coord)) - cx;
+			int dy = Cell_Y(Coord_Cell(u->Coord)) - cy;
+			int d  = dx*dx + dy*dy;
+			if (d < exec_best) { exec_best = d; executor = u; }
+		}
+		if (executor == NULL) continue;  // no unit of that type available
+
+		// Find nearest enemy target.
+		TARGET enemy_target = TARGET_NONE;
+		int exec_x = Cell_X(Coord_Cell(executor->Coord));
+		int exec_y = Cell_Y(Coord_Cell(executor->Coord));
+		int best_d = 0x7FFFFFFF;
+
+		if (o.Action == LLMAdvice::TACTIC_ATTACK_BUILDING) {
+			for (int bi = 0; bi < Buildings.Count(); bi++) {
+				BuildingClass * b = Buildings.Ptr(bi);
+				if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+				if ((HouseClass *)b->House == this) continue;
+				if ((HouseClass *)b->House != NULL && Is_Ally(b->House)) continue;
+				if (*b->Class != o.TargetStruct) continue;
+				int dx = Cell_X(Coord_Cell(b->Coord)) - exec_x;
+				int dy = Cell_Y(Coord_Cell(b->Coord)) - exec_y;
+				int d  = dx*dx + dy*dy;
+				if (d < best_d) { best_d = d; enemy_target = b->As_Target(); }
+			}
+		} else if (o.Action == LLMAdvice::TACTIC_ATTACK_UNIT) {
+			for (int ui = 0; ui < Units.Count(); ui++) {
+				UnitClass * u = Units.Ptr(ui);
+				if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+				if ((HouseClass *)u->House == this) continue;
+				if ((HouseClass *)u->House != NULL && Is_Ally(u->House)) continue;
+				if (*u != o.TargetUnit) continue;
+				int dx = Cell_X(Coord_Cell(u->Coord)) - exec_x;
+				int dy = Cell_Y(Coord_Cell(u->Coord)) - exec_y;
+				int d  = dx*dx + dy*dy;
+				if (d < best_d) { best_d = d; enemy_target = u->As_Target(); }
+			}
+		}
+		if (!Target_Legal(enemy_target)) continue;
+
+		executor->Assign_Target(enemy_target);
+		executor->ArchiveTarget = enemy_target;
+		executor->Assign_Destination(enemy_target);
+		executor->Assign_Mission(MISSION_HUNT);
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Enforce_Pursuit_Leash -- LLM-driven chase limiter.                                *
+ *                                                                                               *
+ *    Reads the per-house pursuit posture from the LLM advisor and clamps how far AI units can   *
+ *    chase enemies from the house's base center:                                                *
+ *      HOLD  -> any unit chasing anything is pulled back to guard.                              *
+ *      LOCAL -> units with a target farther than ~8 cells from Center drop target + guard.      *
+ *      FULL  -> no-op, original engine pursuit behavior.                                        *
+ *    Default for houses the LLM hasn't advised yet is LOCAL (safe). Fires every ~1s per house.  *
+ *=============================================================================================*/
+void HouseClass::Enforce_Pursuit_Leash(void)
+{
+	if (IsHuman) return;
+	if (Center == 0) return;
+
+	// If the LLM authorized an attack, pursuit is forced FULL at the
+	// parse level. But also bail here as a safety net — an attacking
+	// house should NEVER have its units leashed.
+	{
+		LLMAdvice adv = LLMAdvisor_Snapshot_Advice(ID);
+		if (adv.AttackNow && adv.ReceivedTickMs != 0 &&
+		    (GetTickCount() - adv.ReceivedTickMs) < 45000) {
+			return;
+		}
+	}
+
+	AIPursuit posture = LLMAdvisor_Get_Pursuit(ID);
+	if (posture == AIPURSUIT_FULL) return;   // no leash
+
+	CELL base_cell = Coord_Cell(Center);
+
+	// HOLD = 0 cell radius (any target pulled). LOCAL = 8 cells from base.
+	int const leash_cells = (posture == AIPURSUIT_HOLD) ? 0 : 8;
+	int const leash_sq    = leash_cells * leash_cells;
+
+	for (int ui = 0; ui < Units.Count(); ui++) {
+		UnitClass * u = Units.Ptr(ui);
+		if (u == NULL || u->IsInLimbo) continue;
+		if ((HouseClass *)u->House != this) continue;
+		if (u->Strength <= 0) continue;
+		if (*u == UNIT_HARVESTER || *u == UNIT_MCV) continue;
+		if (u->TarCom == TARGET_NONE) continue;
+		if (u->Mission != MISSION_HUNT && u->Mission != MISSION_ATTACK) continue;
+
+		// Distance from *target* to base center — if the enemy has run
+		// beyond the leash, abandon the chase and guard.
+		COORDINATE tcoord = As_Coord(u->TarCom);
+		if (tcoord == 0) continue;
+		CELL tcell = Coord_Cell(tcoord);
+		int dx = Cell_X(tcell) - Cell_X(base_cell);
+		int dy = Cell_Y(tcell) - Cell_Y(base_cell);
+		if (dx*dx + dy*dy <= leash_sq) continue;   // within leash, let it fight
+
+		u->Assign_Target(TARGET_NONE);
+		u->Assign_Mission(MISSION_GUARD_AREA);
+	}
+
+	for (int ii = 0; ii < Infantry.Count(); ii++) {
+		InfantryClass * inf = Infantry.Ptr(ii);
+		if (inf == NULL || inf->IsInLimbo) continue;
+		if ((HouseClass *)inf->House != this) continue;
+		if (inf->Strength <= 0) continue;
+		// Skip specialists — they have their own protocols.
+		if (*inf == INFANTRY_TANYA || *inf == INFANTRY_RENOVATOR ||
+		    *inf == INFANTRY_SPY   || *inf == INFANTRY_THIEF ||
+		    *inf == INFANTRY_MEDIC) continue;
+#ifdef FIXIT_CSII
+		if (*inf == INFANTRY_MECHANIC) continue;
+#endif
+		if (inf->TarCom == TARGET_NONE) continue;
+		if (inf->Mission != MISSION_HUNT && inf->Mission != MISSION_ATTACK) continue;
+
+		COORDINATE tcoord = As_Coord(inf->TarCom);
+		if (tcoord == 0) continue;
+		CELL tcell = Coord_Cell(tcoord);
+		int dx = Cell_X(tcell) - Cell_X(base_cell);
+		int dy = Cell_Y(tcell) - Cell_Y(base_cell);
+		if (dx*dx + dy*dy <= leash_sq) continue;
+
+		inf->Assign_Target(TARGET_NONE);
+		inf->Assign_Mission(MISSION_GUARD_AREA);
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::Mechanic_Heal_Patrol -- Actively point idle mechanics at damaged vehicles.      *
+ *                                                                                             *
+ *    The engine's mechanic auto-heal only fires in MISSION_GUARD_AREA, but player-placed      *
+ *    mechanics default to MISSION_GUARD (stand still, only target if something walks in       *
+ *    range). This loop scans every mechanic owned by this house; if the mechanic is idle      *
+ *    and a damaged friendly vehicle exists within 15 cells, assigns the vehicle as target +   *
+ *    MISSION_ATTACK (which the heal logic treats as "heal"). Runs for BOTH human and AI       *
+ *    houses — mechanic behaves like a medic for vehicles either way.                          *
+ *=============================================================================================*/
+#ifdef FIXIT_CSII
+void HouseClass::Mechanic_Heal_Patrol(void)
+{
+	int const SCAN_RADIUS_CELLS = 15;
+	int const SCAN_RADIUS_SQ    = SCAN_RADIUS_CELLS * SCAN_RADIUS_CELLS;
+
+	for (int i = 0; i < Infantry.Count(); i++) {
+		InfantryClass * mech = Infantry.Ptr(i);
+		if (mech == NULL || mech->IsInLimbo) continue;
+		if ((HouseClass *)mech->House != this) continue;
+		if (*mech != INFANTRY_MECHANIC) continue;
+		if (mech->Strength <= 0) continue;
+
+		// Already doing something useful? Leave it alone.
+		MissionType mm = mech->Mission;
+		if (mm == MISSION_ATTACK || mm == MISSION_MOVE ||
+		    mm == MISSION_ENTER  || mm == MISSION_UNLOAD) continue;
+
+		// Find closest damaged friendly vehicle within scan radius.
+		UnitClass * best = NULL;
+		int best_dist_sq = SCAN_RADIUS_SQ + 1;
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * u = Units.Ptr(ui);
+			if (u == NULL || u->IsInLimbo) continue;
+			if ((HouseClass *)u->House != this) continue;
+			if (u->Strength <= 0) continue;
+			// Skip harvesters / MCVs — not combat units worth heal cycles.
+			if (*u == UNIT_HARVESTER || *u == UNIT_MCV) continue;
+			// Only heal damaged (< full health).
+			if (u->Health_Ratio() >= Rule.ConditionGreen) continue;
+			int dx = Cell_X(Coord_Cell(u->Coord)) - Cell_X(Coord_Cell(mech->Coord));
+			int dy = Cell_Y(Coord_Cell(u->Coord)) - Cell_Y(Coord_Cell(mech->Coord));
+			int d2 = dx*dx + dy*dy;
+			if (d2 > SCAN_RADIUS_SQ) continue;
+			if (d2 < best_dist_sq) { best_dist_sq = d2; best = u; }
+		}
+
+		if (best != NULL) {
+			mech->Assign_Target(best->As_Target());
+			mech->Assign_Destination(best->As_Target());
+			mech->Assign_Mission(MISSION_ATTACK);
+		}
+	}
+}
+#else
+void HouseClass::Mechanic_Heal_Patrol(void) {}
+#endif
+
+
+/***********************************************************************************************
+ * HouseClass::Try_Secret_Agent -- Covert Tanya + Phase Transport CY strike.                   *
+ *                                                                                             *
+ *    Allied-only protocol. Build a Tanya, build a Phase Transport, load Tanya into transport, *
+ *    drive cloaked to enemy CY, unload, send Tanya at the CY. Runs as a slow state machine    *
+ *    (per-house tick, ~5s cadence). Resets to NONE -> BUILDING -> LOADING -> TRANSITING ->    *
+ *    UNLOADING -> ATTACKING -> COOLDOWN -> NONE.                                              *
+ *=============================================================================================*/
+void HouseClass::Try_Secret_Agent(void)
+{
+	if (IsHuman) return;
+
+	// All factions: Tanya is unlocked for everyone in this mod. Delivery
+	// is Phase Transport (Allied) or APC (Soviet fallback, no cloak but
+	// carries infantry the same way). Required prereqs:
+	//   - War Factory (transport)
+	//   - Barracks or Tent (Tanya)
+	// Tech center requirement dropped — was keeping the whole strategy
+	// locked behind late-game builds that AIs rarely reach in this mod.
+	if (BQuantity[STRUCT_WEAP] == 0) return;
+	if (BQuantity[STRUCT_BARRACKS] == 0 && BQuantity[STRUCT_TENT] == 0) return;
+
+	// Find our Tanya (any house-owned, alive). Returns NULL if none.
+	auto find_tanya = [this]() -> InfantryClass * {
+		for (int i = 0; i < Infantry.Count(); i++) {
+			InfantryClass * inf = Infantry.Ptr(i);
+			if (inf == NULL || inf->IsInLimbo) continue;
+			if ((HouseClass *)inf->House != this) continue;
+			if (*inf == INFANTRY_TANYA && inf->Strength > 0) return inf;
+		}
+		return NULL;
+	};
+
+	// Find a transport: Phase Transport (Allied cloaked) preferred.
+	// Fall back to an empty APC for Soviet houses that can't build Phase.
+	auto find_phase = [this]() -> UnitClass * {
+#ifdef FIXIT_PHASETRANSPORT
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass * u = Units.Ptr(i);
+			if (u == NULL || u->IsInLimbo) continue;
+			if ((HouseClass *)u->House != this) continue;
+			if (*u == UNIT_PHASE && u->Strength > 0) return u;
+		}
+#endif
+		// Fallback: empty APC can carry Tanya too (just not cloaked).
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass * u = Units.Ptr(i);
+			if (u == NULL || u->IsInLimbo) continue;
+			if ((HouseClass *)u->House != this) continue;
+			if (*u == UNIT_APC && u->Strength > 0 && !u->Is_Something_Attached()) return u;
+		}
+		return NULL;
+	};
+
+	// Find an enemy Construction Yard (highest-value strike target).
+	auto find_enemy_cy = [this]() -> BuildingClass * {
+		for (int i = 0; i < Buildings.Count(); i++) {
+			BuildingClass * b = Buildings.Ptr(i);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			if ((HouseClass *)b->House == this) continue;
+			if ((HouseClass *)b->House != NULL && Is_Ally(b->House)) continue;
+			if (*b->Class == STRUCT_CONST) return b;
+		}
+		return NULL;
+	};
+
+	InfantryClass * tanya = find_tanya();
+	UnitClass     * phase = find_phase();
+
+	switch (AISecretAgentPhase) {
+
+		case SECRET_AGENT_NONE: {
+			// PASSIVE BUILD-UP: keep Tanya + Phase Transport on the
+			// roster regardless. Both queue when their build slot is
+			// free and we have cash. They sit idle until a real combat
+			// trigger fires the strike.
+			// Only queue specialist units if they're actually BUILDABLE
+			// (prereqs met). Was setting BuildInfantry/BuildUnit without
+			// Can_Build checks, which wedged the slot forever when tech
+			// wasn't there — AI_Unit's early-return saw a non-NONE
+			// BuildUnit and never picked anything else. Bug hunted down
+			// via WASHUMAN_DIAG showing BuildUnit=21 (Phase) stuck.
+			if (tanya == NULL && BuildInfantry == INFANTRY_NONE) {
+				InfantryTypeClass const * tt = &InfantryTypeClass::As_Reference(INFANTRY_TANYA);
+				if (Can_Build(tt, ActLike) && Available_Money() >= 1500) {
+					BuildInfantry = INFANTRY_TANYA;
+				}
+			}
+			if (phase == NULL && BuildUnit == UNIT_NONE) {
+#ifdef FIXIT_PHASETRANSPORT
+				UnitTypeClass const * pt = &UnitTypeClass::As_Reference(UNIT_PHASE);
+				if (Can_Build(pt, ActLike) && Available_Money() >= 1500) {
+					BuildUnit = UNIT_PHASE;
+				} else
+#endif
+				{
+					// Soviet or any house without Phase tech: build an APC.
+					UnitTypeClass const * apct = &UnitTypeClass::As_Reference(UNIT_APC);
+					if (Can_Build(apct, ActLike) && Available_Money() >= 800) {
+						BuildUnit = UNIT_APC;
+					}
+				}
+			}
+			// LAUNCH GATE: Fire the strike whenever we have the pieces
+			// AND any enemy CY exists. Removed the STATE/Attack gating
+			// that kept the strategy dormant for entire games — if we
+			// built Tanya and a transport, the whole point is to use
+			// them, not wait for our base to be attacked.
+			if (tanya != NULL && phase != NULL && find_enemy_cy() != NULL) {
+				AISecretAgentPhase = SECRET_AGENT_LOADING;
+				AISecretAgentLastFrame = Frame;
+			}
+			break;
+		}
+
+		case SECRET_AGENT_LOADING: {
+			if (tanya == NULL || phase == NULL) {
+				// Lost one before loading completed. Restart.
+				AISecretAgentPhase = SECRET_AGENT_NONE;
+				return;
+			}
+			// Tanya already inside? (Phase has at least 1 passenger.)
+			if (phase->Pip_Count() > 0) {
+				AISecretAgentPhase = SECRET_AGENT_TRANSITING;
+				AISecretAgentLastFrame = Frame;
+				return;
+			}
+			// Order Tanya to enter the transport.
+			tanya->Assign_Destination(phase->As_Target());
+			tanya->Assign_Mission(MISSION_ENTER);
+			// Stall guard: 30s without progress -> restart.
+			if (Frame - AISecretAgentLastFrame > TICKS_PER_MINUTE / 2) {
+				AISecretAgentPhase = SECRET_AGENT_NONE;
+			}
+			break;
+		}
+
+		case SECRET_AGENT_TRANSITING: {
+			BuildingClass * cy = find_enemy_cy();
+			if (cy == NULL || phase == NULL) {
+				AISecretAgentPhase = SECRET_AGENT_COOLDOWN;
+				AISecretAgentLastFrame = Frame;
+				return;
+			}
+			// Drive cloaked to a cell next to the CY.
+			COORDINATE ccoord = cy->Center_Coord();
+			CELL ccell = Coord_Cell(ccoord);
+			int dx = Cell_X(Coord_Cell(phase->Coord)) - Cell_X(ccell);
+			int dy = Cell_Y(Coord_Cell(phase->Coord)) - Cell_Y(ccell);
+			int dist_sq = dx*dx + dy*dy;
+			if (dist_sq <= 9) {  // within 3 cells
+				AISecretAgentPhase = SECRET_AGENT_UNLOADING;
+				AISecretAgentLastFrame = Frame;
+				return;
+			}
+			phase->Assign_Destination(cy->As_Target());
+			phase->Assign_Mission(MISSION_MOVE);
+			// Stall guard.
+			if (Frame - AISecretAgentLastFrame > TICKS_PER_MINUTE * 3) {
+				AISecretAgentPhase = SECRET_AGENT_COOLDOWN;
+				AISecretAgentLastFrame = Frame;
+			}
+			break;
+		}
+
+		case SECRET_AGENT_UNLOADING: {
+			if (phase == NULL) {
+				AISecretAgentPhase = SECRET_AGENT_COOLDOWN;
+				AISecretAgentLastFrame = Frame;
+				return;
+			}
+			phase->Assign_Mission(MISSION_UNLOAD);
+			if (phase->Pip_Count() == 0) {
+				AISecretAgentPhase = SECRET_AGENT_ATTACKING;
+				AISecretAgentLastFrame = Frame;
+			}
+			if (Frame - AISecretAgentLastFrame > TICKS_PER_MINUTE) {
+				AISecretAgentPhase = SECRET_AGENT_ATTACKING;
+				AISecretAgentLastFrame = Frame;
+			}
+			break;
+		}
+
+		case SECRET_AGENT_ATTACKING: {
+			BuildingClass * cy = find_enemy_cy();
+			InfantryClass * t = find_tanya();   // re-find post-unload
+			if (t == NULL || cy == NULL) {
+				AISecretAgentPhase = SECRET_AGENT_COOLDOWN;
+				AISecretAgentLastFrame = Frame;
+				return;
+			}
+			t->Assign_Target(cy->As_Target());
+			t->Assign_Destination(cy->As_Target());
+			t->Assign_Mission(MISSION_HUNT);
+			// Mission ends when CY dies, Tanya dies, or 2 minutes pass.
+			if (Frame - AISecretAgentLastFrame > TICKS_PER_MINUTE * 2) {
+				AISecretAgentPhase = SECRET_AGENT_COOLDOWN;
+				AISecretAgentLastFrame = Frame;
+			}
+			break;
+		}
+
+		case SECRET_AGENT_COOLDOWN: {
+			// 5 minute cooldown before another secret-agent strike.
+			if (Frame - AISecretAgentLastFrame > TICKS_PER_MINUTE * 5) {
+				AISecretAgentPhase = SECRET_AGENT_NONE;
+			}
+			break;
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Reactive_Defense -- Recall idle units when a friendly building is attacked.  *
+ *                                                                                             *
+ *    Scans for enemy units within 8 cells of any owned building. For each attacker found,     *
+ *    pulls up to 4 idle armed friendly units/infantry within 20 cells and orders them to      *
+ *    engage the attacker (TarCom + MISSION_HUNT). This makes the AI's base feel alive --      *
+ *    when you raid them, defenders converge on the threat instead of standing idle on the     *
+ *    perimeter.                                                                               *
+ *=============================================================================================*/
+void HouseClass::AI_Reactive_Defense(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+
+	int const ATTACK_RADIUS  = CELL_LEPTON_W * 8;
+	int const RECALL_RADIUS  = CELL_LEPTON_W * 20;
+	int const MAX_DEFENDERS  = 4;
+
+	for (int bi = 0; bi < Buildings.Count(); bi++) {
+		BuildingClass const * b = Buildings.Ptr(bi);
+		if (b == NULL || b->IsInLimbo || (HouseClass *)b->House != this || b->Strength <= 0) continue;
+
+		COORDINATE bcoord = b->Center_Coord();
+
+		// CY gets a much larger defender quota -- losing it ends the AI.
+		int max_defenders_here = (*b == STRUCT_CONST) ? 10 : MAX_DEFENDERS;
+
+		// Find an enemy attacker close to this building.
+		TechnoClass * threat = NULL;
+
+		for (int ui = 0; ui < Units.Count() && threat == NULL; ui++) {
+			UnitClass * eu = Units.Ptr(ui);
+			if (eu == NULL || eu->IsInLimbo || eu->Strength <= 0) continue;
+			if (Is_Ally(eu)) continue;
+			if (eu->Is_Cloaked(this)) continue;
+			if (::Distance(bcoord, eu->Center_Coord()) <= ATTACK_RADIUS) threat = eu;
+		}
+		for (int ii = 0; ii < Infantry.Count() && threat == NULL; ii++) {
+			InfantryClass * ei = Infantry.Ptr(ii);
+			if (ei == NULL || ei->IsInLimbo || ei->Strength <= 0) continue;
+			if (Is_Ally(ei)) continue;
+			if (ei->Is_Cloaked(this)) continue;
+			if (::Distance(bcoord, ei->Center_Coord()) <= ATTACK_RADIUS) threat = ei;
+		}
+		if (threat == NULL) continue;
+
+		// Record attack pressure in the zone the threat is in.
+		ZoneType tz = Which_Zone(threat->Center_Coord());
+		if (tz != ZONE_NONE) {
+			ZoneAttackPressure[tz] += 25;
+			if (ZoneAttackPressure[tz] > 500) ZoneAttackPressure[tz] = 500;
+		}
+
+		TARGET threat_target = threat->As_Target();
+		int defenders_assigned = 0;
+
+		// Pull idle armed units within RECALL_RADIUS.
+		for (int ui = 0; ui < Units.Count() && defenders_assigned < max_defenders_here; ui++) {
+			UnitClass * du = Units.Ptr(ui);
+			if (du == NULL || du->IsInLimbo || (HouseClass *)du->House != this || du->Strength <= 0) continue;
+			if (*du == UNIT_HARVESTER || *du == UNIT_MCV) continue;
+			if (!du->Is_Weapon_Equipped()) continue;
+			if (du->Mission == MISSION_ATTACK || du->Mission == MISSION_HUNT) continue;
+			if (Target_Legal(du->TarCom)) continue;
+			if (::Distance(du->Center_Coord(), bcoord) > RECALL_RADIUS) continue;
+
+			du->Assign_Target(threat_target);
+			du->Assign_Mission(MISSION_HUNT);
+			defenders_assigned++;
+		}
+
+		for (int ii = 0; ii < Infantry.Count() && defenders_assigned < max_defenders_here; ii++) {
+			InfantryClass * di = Infantry.Ptr(ii);
+			if (di == NULL || di->IsInLimbo || (HouseClass *)di->House != this || di->Strength <= 0) continue;
+			if (!di->Is_Weapon_Equipped()) continue;
+			if (di->Mission == MISSION_ATTACK || di->Mission == MISSION_HUNT) continue;
+			if (Target_Legal(di->TarCom)) continue;
+			if (::Distance(di->Center_Coord(), bcoord) > RECALL_RADIUS) continue;
+
+			di->Assign_Target(threat_target);
+			di->Assign_Mission(MISSION_HUNT);
+			defenders_assigned++;
+		}
+	}
+}
+
+
+/***********************************************************************************************
+ * HouseClass::AI_Air_Strike -- Send ready aircraft on attack runs proactively.                *
+ *                                                                                             *
+ *    Aircraft (helicopters/jets) sit idle on their pads until the attack timer fires. This    *
+ *    pass keeps them productive: any owned, weapon-equipped aircraft that is alive and not    *
+ *    already attacking gets sent against the current strategic target.                        *
+ *=============================================================================================*/
+void HouseClass::AI_Air_Strike(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+	if (Aircraft.Count() == 0) return;
+
+	TARGET strategic = TARGET_NONE;
+	bool computed = false;
+
+	for (int ai = 0; ai < Aircraft.Count(); ai++) {
+		AircraftClass * a = Aircraft.Ptr(ai);
+		if (a == NULL || a->IsInLimbo || (HouseClass *)a->House != this || a->Strength <= 0) continue;
+		if (!a->Is_Weapon_Equipped()) continue;
+		if (a->Ammo == 0) continue;        // out of ammo, must rearm
+		if (a->Mission == MISSION_ATTACK || a->Mission == MISSION_HUNT) continue;
+		if (Target_Legal(a->TarCom)) continue;
+
+		if (!computed) {
+			strategic = Choose_Strategic_Target();
+			computed = true;
+		}
+		if (!Target_Legal(strategic)) return;
+
+		a->Assign_Target(strategic);
+		a->Assign_Mission(MISSION_ATTACK);
+	}
+}
+
+
+void HouseClass::AI_Attack_Prep(void)
+{
+	assert(Houses.ID(this) == ID);
+	// PROTOCOL DISABLED -- the 115% force-ratio + tech gating wasn't
+	// behaving as intended; AI now uses its native attack timer only.
+	return;
+
+	if (IsHuman) return;
+	if (Enemy == HOUSE_NONE) return;
+
+	HouseClass const * enemy = HouseClass::As_Pointer(Enemy);
+	if (enemy == NULL) return;
+
+	int my_force    = (int)CurUnits + (int)CurInfantry;
+	int enemy_force = (int)enemy->CurUnits + (int)enemy->CurInfantry;
+	if (enemy_force < 3) return;  // enemy has almost nothing; regular timer is fine
+
+	int threshold_attack = (enemy_force * 115) / 100;  // 1.15x
+	int threshold_stuck  = (enemy_force *  80) / 100;  // 0.80x
+
+	bool ready  = (my_force >= threshold_attack);
+	bool stuck  = (my_force <  threshold_stuck);
+
+	// Tech gate: do not launch the first attack wave until we have at
+	// least a radar + tech center unless 15 minutes have elapsed (hard
+	// cap so a crippled AI still does something).
+	bool have_tech = (BQuantity[STRUCT_RADAR] > 0) &&
+	                 (BQuantity[STRUCT_ADVANCED_TECH] > 0 || BQuantity[STRUCT_SOVIET_TECH] > 0);
+	bool time_exempt = (Frame > (15 * TICKS_PER_MINUTE));
+	if (!have_tech && !time_exempt) {
+		ready = false;
+	}
+
+	if (stuck) {
+		if (PrepStuckFrame == 0) {
+			PrepStuckFrame = Frame;
+		} else if ((Frame - PrepStuckFrame) > (5 * TICKS_PER_MINUTE)) {
+			ready = true;   // 5 minutes behind -- launch anyway
+		}
+	} else {
+		PrepStuckFrame = 0;
+	}
+
+	if (ready) {
+		Attack = 0;         // AI_Attack will fire on the next tick
+		PrepStuckFrame = 0;
+	}
+}
+
+
 void HouseClass::AI(void)
 {
 	assert(Houses.ID(this) == ID);
@@ -925,6 +2886,603 @@ void HouseClass::AI(void)
 		IsBaseBuilding = true;
 		IsStarted = true;
 		IsAlerted = true;
+	}
+
+	// One-shot AI starting-credits bonus: +10000 on top of whatever the lobby
+	// set (so a 10000-credit skirmish gives AI players 20000). Gated by a
+	// flag so it only fires once per house.
+	if (!IsHuman && !IsAIBoostedCredits) {
+		IsAIBoostedCredits = true;
+		Credits += 10000;
+		Control.InitialCredits += 10000;
+		VisibleCredits.Current = Credits;
+		// First drip gift fires 5 game-minutes after match start.
+		AINextCreditGiftFrame = (unsigned long)Frame + (5 * TICKS_PER_MINUTE);
+
+	}
+
+	// AI-ONLY MODE MCV DEPLOY — runs every tick (cheap — no-op if
+	// already deployed) until the MCV is in flight or a CY exists.
+	if (WasHuman && BQuantity[STRUCT_CONST] == 0 && UQuantity[UNIT_MCV] > 0) {
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * u = Units.Ptr(ui);
+			if (u == NULL || u->IsInLimbo) continue;
+			if ((HouseClass *)u->House != this) continue;
+			if (*u != UNIT_MCV) continue;
+			if (u->Mission == MISSION_UNLOAD) continue;  // already deploying
+			u->Assign_Mission(MISSION_GUARD);
+			u->Assign_Target(TARGET_NONE);
+			u->Assign_Destination(TARGET_NONE);
+			u->Assign_Mission(MISSION_UNLOAD);
+			u->Commence();
+		}
+	}
+
+	// AI-ONLY DIAGNOSTIC — every ~10 game-seconds, dump what
+	// AI_Building is seeing for hijacked houses so we can diagnose
+	// why nothing is getting built. Shows whether Center is set,
+	// what's queued, and cash state.
+	if (WasHuman && (Frame % 150) == (unsigned)((ID + 50) % 150)) {
+		LLMAdvisor_Log(
+			"WASHUMAN_DIAG h=%d Frame=%lu Center=%s CurBldg=%d CurUnits=%d "
+			"IsBaseBuilding=%d IsStarted=%d IsAlerted=%d "
+			"BuildStructure=%d BuildUnit=%d credits=%ld MaxBld=%u MaxUnit=%u",
+			(int)this->ID, (unsigned long)Frame,
+			Center == 0 ? "UNSET" : "SET",
+			(int)CurBuildings, (int)CurUnits,
+			IsBaseBuilding ? 1 : 0, IsStarted ? 1 : 0, IsAlerted ? 1 : 0,
+			(int)BuildStructure, (int)BuildUnit,
+			(long)Credits,
+			Control.MaxBuilding, Control.MaxUnit);
+	}
+
+	// Periodic credit drip: +5000 every 5 game minutes per AI house.
+	// Keeps AI economies viable in long matches where harvesters are
+	// getting harassed and refineries die. Per-house frame tracking so
+	// no double-gifts.
+	if (!IsHuman && AINextCreditGiftFrame > 0 && (unsigned long)Frame >= AINextCreditGiftFrame) {
+		// Gift eligibility: must have at least 1 CY and 1 refinery still
+		// standing. A house that lost both is already collapsing — a
+		// gift just prolongs the zombie state. Reschedule the timer
+		// either way so a house that rebuilds eligibility still gets
+		// a future gift on the normal cadence.
+		bool eligible = (BQuantity[STRUCT_CONST] > 0 && BQuantity[STRUCT_REFINERY] > 0);
+		if (eligible) {
+			Credits += 10000;
+			VisibleCredits.Current = Credits;
+		}
+		AINextCreditGiftFrame = (unsigned long)Frame + (5 * TICKS_PER_MINUTE);
+	}
+
+	// AI-only: every ~20 seconds, sweep units idle near our production
+	// buildings so stuck units don't jam factory/refinery exits. Staggered
+	// by house ID so not every AI house runs on the same frame.
+	if (!IsHuman && (Frame % 300) == (unsigned)(ID % 300)) {
+		Super_Unstick();
+	}
+
+	// LLM strategic advisor — non-blocking, self-throttled to one publish
+	// per ~90s real time across all AI houses. Cheap no-op otherwise.
+	LLMAdvisor_Tick(this);
+
+	// SECRET_AGENT protocol — Allied AIs run a covert Tanya + Phase
+	// Transport CY strike on a slow state machine. Tick every ~5s
+	// staggered by house ID.
+	if (!IsHuman && (Frame % 75) == (unsigned)((ID + 30) % 75)) {
+		Try_Secret_Agent();
+	}
+
+	// WHITE TOWEL — raise the surrender latch when position is hopeless.
+	// Triggers: (1) LLM advice says SURRENDER explicitly, OR
+	// (2) auto-detect: no CY AND (CurBuildings<=2 OR no WF AND no refinery).
+	// Once latched, every ~5s Fire_Sale any remaining structures and
+	// send every unit on MISSION_HUNT for a final charge.
+	// 20 game-minute minimum before ANY surrender is allowed. Prevents
+	// early-game fire-sale cascades where losing starting units triggers
+	// the "no CY" auto-detect before the MCV even deploys.
+	if (!IsHuman && !IsSurrendered && (unsigned long)Frame >= 18000 &&
+	    (Frame % 75) == (unsigned)((ID + 50) % 75)) {
+		bool auto_done = false;
+		int armor_now = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER] - (int)UQuantity[UNIT_MCV];
+		if (BQuantity[STRUCT_CONST] == 0) {
+			bool no_production = (BQuantity[STRUCT_WEAP] == 0 && BQuantity[STRUCT_TENT] == 0
+			                       && BQuantity[STRUCT_BARRACKS] == 0);
+			bool no_economy    = (BQuantity[STRUCT_REFINERY] == 0 && UQuantity[UNIT_HARVESTER] == 0);
+			if (CurBuildings <= 2 || no_production || no_economy) {
+				auto_done = true;
+			}
+		}
+		bool llm_done = false;
+		{
+			LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+			if (adv.Strategy == AISTRAT_SURRENDER && adv.ReceivedTickMs != 0 &&
+			    (GetTickCount() - adv.ReceivedTickMs) < 45000) {
+				llm_done = true;
+			}
+		}
+		if (auto_done || llm_done) {
+			LLMAdvisor_Log("WHITE_TOWEL h=%d reason=%s bldgs=%d armor=%d CY=%d",
+				ID, llm_done ? "LLM_SURRENDER" : "AUTO_HOPELESS",
+				(int)CurBuildings, armor_now, (int)BQuantity[STRUCT_CONST]);
+			IsSurrendered = true;
+		}
+	}
+
+	// Execute surrender every tick while latched. Fire_Sale removes one
+	// building per call; Do_All_To_Hunt sends every unit out to die.
+	if (!IsHuman && IsSurrendered && (Frame % 75) == (unsigned)((ID + 10) % 75)) {
+		if (CurBuildings > 0) Fire_Sale();
+		Do_All_To_Hunt();
+	}
+
+	// MECHANIC HEAL PATROL — applies to BOTH human and AI houses.
+	// Tick every ~3 seconds staggered by house ID so mechanics actively
+	// seek damaged vehicles without the player needing to manually
+	// guard-area them.
+	if ((Frame % 45) == (unsigned)((ID + 15) % 45)) {
+		Mechanic_Heal_Patrol();
+	}
+
+	// DON'T-CHASE PROTOCOL — when AI is low on combat units, recall
+	// everyone to base. Stops the AI from feeding survivors into
+	// pointless skirmishes when the army needs to rebuild. Tick every
+	// ~4 seconds, staggered by house ID.
+	if (!IsHuman && (Frame % 60) == (unsigned)((ID + 20) % 60)) {
+		Recall_Scarce_Units();
+	}
+
+	// LLM-DRIVEN PURSUIT LEASH — clamp chase range to whatever posture
+	// the advisor picked (HOLD / LOCAL / FULL). Runs every ~1s per house,
+	// staggered by ID so not all houses hit the lists on the same frame.
+	if (!IsHuman && (Frame % 15) == (unsigned)((ID + 7) % 15)) {
+		Enforce_Pursuit_Leash();
+	}
+
+	// SLEDGEHAMMER AGGRESSION — if this AI house is hoarding massive
+	// armor (>=30) and hasn't attacked in the last 60 game-seconds,
+	// override the LLM's passive advice entirely: set PUSH_BUILDING +
+	// AttackNow + FULL pursuit + reset the Attack timer so the wave
+	// fires THIS tick. Last-resort breaker for when model defaults
+	// lock a house into hoarding forever.
+	if (!IsHuman && (Frame % 120) == (unsigned)((ID + 55) % 120)) {
+		int armor_sh = (int)CurUnits
+		             - (int)UQuantity[UNIT_HARVESTER]
+		             - (int)UQuantity[UNIT_MCV];
+		static unsigned long s_last_wave_frame[HOUSE_COUNT] = {0};
+		// Treat any time Attack timer is ~60s+ past expiry as "not attacking".
+		if (armor_sh >= 30) {
+			unsigned long since = (unsigned long)Frame - s_last_wave_frame[ID];
+			if (since > TICKS_PER_MINUTE) {
+				LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+				bool passive = (adv.Strategy == AISTRAT_ARMY_BUILD ||
+				                adv.Strategy == AISTRAT_GROW ||
+				                adv.Strategy == AISTRAT_SIEGE_PREP ||
+				                adv.Strategy == AISTRAT_DEFEND ||
+				                adv.Strategy == AISTRAT_ABB ||
+				                adv.Strategy == AISTRAT_NONE);
+				if (passive) {
+					LLMAdvisor_Log("SLEDGEHAMMER h=%d armor=%d — forcing PUSH_BUILDING wave",
+						ID, armor_sh);
+					LLMAdvisor_Force_Push(this->ID);
+					Attack = 0;  // so Check_Attack returns URGENCY_CRITICAL immediately
+					s_last_wave_frame[ID] = (unsigned long)Frame;
+				}
+			}
+		}
+	}
+
+	// UNIT MISSION LOG — timestamped per-house dump of what the engine is
+	// actually telling units to do. Fires every ~8s (120 frames) per house.
+	// Writes to UNIT_MISSIONS.log next to the binary so we can correlate
+	// LLM advice with actual unit commands and find conflicts.
+	if (!IsHuman && (Frame % 120) == (unsigned)((ID + 40) % 120)) {
+		static FILE * mission_fp = NULL;
+		if (mission_fp == NULL) {
+			mission_fp = fopen("UNIT_MISSIONS.log", "a");
+		}
+		if (mission_fp != NULL) {
+			int armor = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER] - (int)UQuantity[UNIT_MCV];
+			LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+			AIPursuit pursuit = LLMAdvisor_Get_Pursuit(this->ID);
+			char const * pname = "?";
+			switch (pursuit) {
+				case AIPURSUIT_HOLD: pname = "HOLD"; break;
+				case AIPURSUIT_LOCAL: pname = "LOCAL"; break;
+				case AIPURSUIT_FULL: pname = "FULL"; break;
+				default: pname = "DEFAULT"; break;
+			}
+
+			fprintf(mission_fp, "[F%lu] h%d armor=%d pursuit=%s wave=%d\n",
+				(unsigned long)Frame, ID, armor, pname, (int)AIWaveCountInCycle);
+
+			int logged = 0;
+			for (int ui = 0; ui < Units.Count() && logged < 20; ui++) {
+				UnitClass * u = Units.Ptr(ui);
+				if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+				if ((HouseClass *)u->House != this) continue;
+				if (*u == UNIT_HARVESTER || *u == UNIT_MCV) continue;
+
+				char const * mname = "?";
+				switch (u->Mission) {
+					case MISSION_GUARD:      mname = "GUARD"; break;
+					case MISSION_GUARD_AREA: mname = "GUARD_AREA"; break;
+					case MISSION_HUNT:       mname = "HUNT"; break;
+					case MISSION_ATTACK:     mname = "ATTACK"; break;
+					case MISSION_MOVE:       mname = "MOVE"; break;
+					case MISSION_RETREAT:    mname = "RETREAT"; break;
+					case MISSION_ENTER:      mname = "ENTER"; break;
+					case MISSION_NONE:       mname = "NONE"; break;
+					default:                 mname = "OTHER"; break;
+				}
+				CELL ucell = Coord_Cell(u->Coord);
+				bool has_tar = (u->TarCom != TARGET_NONE);
+				bool has_nav = (u->NavCom != TARGET_NONE);
+				fprintf(mission_fp, "  u%d %s cell=%d mis=%s tar=%d nav=%d\n",
+					ui, "UNIT", (int)ucell, mname, has_tar ? 1 : 0, has_nav ? 1 : 0);
+				logged++;
+			}
+			fflush(mission_fp);
+		}
+	}
+
+	// WEB STATS — write game_stats.json for the live dashboard. Only
+	// one house triggers this (ID==13 is arbitrary — just ensures single
+	// writer). Every ~4s real time.
+	if (ID == 13 && (Frame % 60) == 0) {
+		LLMAdvisor_Write_Web_Stats();
+	}
+
+	// HVT SNAP — units that killed their target and are sitting inside
+	// enemy territory with nothing in their ring-scan range auto-retarget
+	// to the nearest living enemy building. Stops the "attack, return,
+	// try again" dance between waves. Fires every ~2s, staggered by ID.
+	if (!IsHuman && (Frame % 30) == (unsigned)((ID + 17) % 30)) {
+		Snap_To_Nearby_HVT();
+	}
+
+	// STUCK-UNIT DETECTOR — bookkeep Coord-vs-last-seen + idle filter so
+	// the snapshot builder can publish a list of genuinely wedged units
+	// to the LLM. Cheap per-unit; runs every ~1s.
+	if (!IsHuman && (Frame % 15) == (unsigned)((ID + 11) % 15)) {
+		Update_Stuck_Tracking();
+	}
+	// Apply whatever per-unit unstick actions the last LLM cycle returned.
+	// Runs ~1s after the detector so the advisor has a chance to fill in.
+	if (!IsHuman && (Frame % 60) == (unsigned)((ID + 30) % 60)) {
+		Apply_Stuck_Actions();
+	}
+
+	// TACTICAL ORDERS — per-role unit dispatch from the LLM. Fires every
+	// ~3s, staggered by ID. Quick enough that the LLM's intent reaches
+	// real units within one cycle of its advice landing.
+	if (!IsHuman && (Frame % 45) == (unsigned)((ID + 22) % 45)) {
+		Apply_Tactical_Orders();
+	}
+
+	// STAGE_ATTACK — when LLM said "gather army at midpoint", this
+	// runs every ~3s to (a) move combat units toward the rally and
+	// (b) auto-promote to PUSH_BUILDING once critical mass has arrived.
+	if (!IsHuman && (Frame % 45) == (unsigned)((ID + 33) % 45)) {
+		LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+		if (adv.ReceivedTickMs != 0 &&
+		    (GetTickCount() - adv.ReceivedTickMs) < 45000 &&
+		    adv.Strategy == AISTRAT_STAGE_ATTACK) {
+			Execute_Staging();
+		}
+	}
+
+	// PER-HOUSE STATE SNAPSHOT — dumps unit/building counts to the log
+	// every ~30 game-seconds so the human reviewer can correlate LLM
+	// advice with actual game state. Staggered by ID.
+	if (!IsHuman && (Frame % 450) == (unsigned)((ID + 100) % 450)) {
+		int armor = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER] - (int)UQuantity[UNIT_MCV];
+		int defenses = (int)BQuantity[STRUCT_PILLBOX] + (int)BQuantity[STRUCT_CAMOPILLBOX]
+		             + (int)BQuantity[STRUCT_TURRET]  + (int)BQuantity[STRUCT_FLAME_TURRET]
+		             + (int)BQuantity[STRUCT_TESLA]
+		             + (int)BQuantity[STRUCT_SAM]    + (int)BQuantity[STRUCT_AAGUN];
+		LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+		char const * strat = "NONE";
+		switch (adv.Strategy) {
+			case AISTRAT_GROW:          strat = "GROW"; break;
+			case AISTRAT_ARMY_BUILD:    strat = "ARMY_BUILD"; break;
+			case AISTRAT_SIEGE_PREP:    strat = "SIEGE_PREP"; break;
+			case AISTRAT_PUSH_BUILDING: strat = "PUSH_BUILDING"; break;
+			case AISTRAT_PUSH_UNIT:     strat = "PUSH_UNIT"; break;
+			case AISTRAT_DEFEND:        strat = "DEFEND"; break;
+			case AISTRAT_ABB:           strat = "ABB"; break;
+			default: break;
+		}
+		LLMAdvisor_Log(
+			"STATE h=%d credits=%ld power=%d/%d armor=%d harv=%d inf=%d "
+			"ref=%d wf=%d brx=%d tent=%d radar=%d tech=%d sovtech=%d "
+			"mslo=%d iron=%d chrono=%d def=%d[pill=%d,camo=%d,turr=%d,flame=%d,tesla=%d,sam=%d,aa=%d] "
+			"strat=%s wave=%d",
+			(int)this->ID, (long)Credits, (int)Power, (int)Drain,
+			armor,
+			(int)UQuantity[UNIT_HARVESTER],
+			(int)CurInfantry,
+			(int)BQuantity[STRUCT_REFINERY],
+			(int)BQuantity[STRUCT_WEAP],
+			(int)BQuantity[STRUCT_BARRACKS],
+			(int)BQuantity[STRUCT_TENT],
+			(int)BQuantity[STRUCT_RADAR],
+			(int)BQuantity[STRUCT_ADVANCED_TECH],
+			(int)BQuantity[STRUCT_SOVIET_TECH],
+			(int)BQuantity[STRUCT_MSLO],
+			(int)BQuantity[STRUCT_IRON_CURTAIN],
+			(int)BQuantity[STRUCT_CHRONOSPHERE],
+			defenses,
+			(int)BQuantity[STRUCT_PILLBOX],
+			(int)BQuantity[STRUCT_CAMOPILLBOX],
+			(int)BQuantity[STRUCT_TURRET],
+			(int)BQuantity[STRUCT_FLAME_TURRET],
+			(int)BQuantity[STRUCT_TESLA],
+			(int)BQuantity[STRUCT_SAM],
+			(int)BQuantity[STRUCT_AAGUN],
+			strat, (int)AIWaveCountInCycle);
+	}
+
+	// On-screen notification when fresh advice arrives. Drain returns one
+	// pending house at a time — loop until empty so a multi-AI cycle
+	// surfaces every house's banner in the same tick.
+	{
+		char msg[160];
+		while (LLMAdvisor_Drain_Notification(msg, sizeof(msg))) {
+			Session.Messages.Add_Message(NULL, 0, msg, Session.ColorIdx,
+				TPF_6PT_GRAD|TPF_USE_GRAD_PAL|TPF_FULLSHADOW,
+				Rule.MessageDelay * TICKS_PER_MINUTE);
+		}
+	}
+
+	// Harvester watchdog runs for ALL houses (human + AI). Same freeze
+	// patterns affect both. Staggered by ID.
+	if ((Frame % 300) == (unsigned)((ID + 100) % 300)) {
+		Harvester_Watchdog();
+	}
+
+	// MCV waste cleanup (AI only, every ~30s): if AI has both a CY and
+	// a spare MCV, blow up the MCV. The AI can't reliably find a deploy
+	// spot near a crowded base, so it just twitches around. Killing it
+	// frees the unit slot and stops the twitching.
+	if (!IsHuman && (Frame % 450) == (unsigned)((ID + 200) % 450)) {
+		if (BQuantity[STRUCT_CONST] > 0) {
+			for (int ui = 0; ui < Units.Count(); ui++) {
+				UnitClass * mcv = Units.Ptr(ui);
+				if (mcv == NULL || mcv->IsInLimbo || (HouseClass *)mcv->House != this || mcv->Strength <= 0) continue;
+				if (*mcv != UNIT_MCV) continue;
+				int dmg = mcv->Strength;
+				mcv->Take_Damage(dmg, 0, WARHEAD_HE, NULL, true);
+			}
+		}
+	}
+
+	// Radar anti-stealth runs for ALL houses (human + AI). Force enemy
+	// cloaked units within 10 cells of one of our radars to uncloak.
+	// Frequent (every ~2 sec) so a fast-moving Phase Transport gets caught.
+	if ((Frame % 30) == (unsigned)((ID + 5) % 30)) {
+		Radar_Reveal_Cloaks();
+	}
+
+	// TEST BUILD: reveal shroud for the human player at scenario start.
+	// Frame resets to 0 each scenario so this self-triggers per game.
+	if (this == PlayerPtr && Frame == 30) {
+		for (CELL c = 0; c < MAP_CELL_TOTAL; c++) {
+			if (Map.In_Radar(c)) {
+				Map.Map_Cell(c, PlayerPtr);
+			}
+		}
+
+		// Unlock Medic, Mechanic, and Phase Transport for all factions in
+		// skirmish so the AI (and the player) can build them from any
+		// barracks / war factory.
+		long all_mask = HOUSEF_ALLIES | HOUSEF_SOVIET | HOUSEF_OTHERS;
+
+		InfantryTypeClass * medic = (InfantryTypeClass *)&InfantryTypeClass::As_Reference(INFANTRY_MEDIC);
+		medic->Ownable = all_mask;
+		if ((int)medic->Level < 0) medic->Level = 1;
+
+		// ION CANNON: rebuild the SPC_GPS SuperClass instance with a
+		// recharge time = 1.5x the nuke recharge.
+		int ion_recharge_ticks = (int)(TICKS_PER_MINUTE * Rule.NukeTime * 3 / 2);
+		for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
+			HouseClass * hp = HouseClass::As_Pointer(h);
+			if (hp == NULL || !hp->IsActive) continue;
+			new (&hp->SuperWeapon[SPC_GPS]) SuperClass(
+				ion_recharge_ticks, false,
+				VOX_NONE, VOX_NONE, VOX_NOT_READY, VOX_INSUFFICIENT_POWER);
+		}
+
+		// Boost sight range on defensive buildings so they can detect
+		// cloaked units (Phase Transport) from further away.
+		static StructType const _defenses[] = {
+			STRUCT_PILLBOX, STRUCT_CAMOPILLBOX, STRUCT_TURRET,
+			STRUCT_FLAME_TURRET, STRUCT_SAM, STRUCT_AAGUN, STRUCT_TESLA
+		};
+		for (int di = 0; di < (int)(sizeof(_defenses)/sizeof(_defenses[0])); di++) {
+			BuildingTypeClass * dt = (BuildingTypeClass *)&BuildingTypeClass::As_Reference(_defenses[di]);
+			if (dt->SightRange < 8) dt->SightRange = 8;
+		}
+
+		// Power Line outpost: repurpose Forward Command Post as a cheap
+		// build-radius extender. $100, requires tech center, has wide
+		// adjacency so the AI / player can chain bases outward.
+		BuildingTypeClass * fcom = (BuildingTypeClass *)&BuildingTypeClass::As_Reference(STRUCT_FORWARD_COM);
+		fcom->Ownable      = all_mask;
+		fcom->Cost         = 100;
+		fcom->Adjacent     = 6;                                          // wide build radius
+		fcom->Prerequisite = STRUCTF_ADVANCED_TECH | STRUCTF_SOVIET_TECH;
+		fcom->Level        = 5;
+
+		// Tanya: keep her pistol (Colt45) as PRIMARY for anti-infantry,
+		// but add the Dragon rocket launcher as SECONDARY for anti-armor /
+		// anti-air. The engine's What_Weapon_Should_I_Use picks the right
+		// weapon based on target type via Allowed_Threats. Also bump
+		// Dragon's base damage to 1.5x (one-shot, idempotent across
+		// scenario reloads via static guard); this also buffs E3 rocket
+		// soldiers, which is fine.
+		WeaponTypeClass * dragon = WeaponTypeClass::As_Pointer(WEAPON_DRAGON);
+		WeaponTypeClass * pistol = WeaponTypeClass::As_Pointer(WEAPON_COLT45);
+		if (dragon != NULL) {
+			static bool dragon_buffed = false;
+			if (!dragon_buffed) {
+				dragon->Attack = (dragon->Attack * 3) / 2;
+				dragon_buffed = true;
+			}
+			InfantryTypeClass * tanya = (InfantryTypeClass *)&InfantryTypeClass::As_Reference(INFANTRY_TANYA);
+			if (pistol != NULL) tanya->PrimaryWeapon = pistol;
+			tanya->SecondaryWeapon = dragon;
+			tanya->Cost = 1500;
+		}
+
+#ifdef FIXIT_CSII
+		InfantryTypeClass * mech = (InfantryTypeClass *)&InfantryTypeClass::As_Reference(INFANTRY_MECHANIC);
+		mech->Ownable = all_mask;
+		if ((int)mech->Level < 0) mech->Level = 1;
+		// Mechanic scan range: was ~2 cells (tiny weapon range doubled).
+		// Boost to 20 cells so mechanics actively seek out damaged
+		// vehicles anywhere in the base instead of only repairing what
+		// walks past them. Stored in leptons (256 per cell).
+		mech->ThreatRange = CELL_LEPTON_W * 20;
+		// Heal weapon range 1 cell -> 2 cells so mechanic doesn't have
+		// to be LITERALLY touching the tank. GoodWrench weapon w/
+		// Mechanical warhead is the mechanic's primary.
+		WeaponTypeClass * wrench = WeaponTypeClass::As_Pointer(WEAPON_GOODWRENCH);
+		if (wrench != NULL) {
+			wrench->Range = CELL_LEPTON_W * 2;
+		}
+
+		// Allied tank rebalance — vanilla RA favors Soviet armor heavily
+		// (Mammoth + Tesla + V2). Buff Allied options so AI Allied
+		// houses can compete:
+		//  - Medium Tank: HP 300 -> 400 (still less than Heavy/Mammoth)
+		//  - Chrono Tank: cost 2400 -> 1800 (more often affordable)
+		//  - Light Tank:  HP 300 -> 350 (slight resilience boost)
+		{
+			UnitTypeClass * mt2 = (UnitTypeClass *)&UnitTypeClass::As_Reference(UNIT_MTANK2);
+			if (mt2->MaxStrength < 400) mt2->MaxStrength = 400;
+			UnitTypeClass * lt  = (UnitTypeClass *)&UnitTypeClass::As_Reference(UNIT_LTANK);
+			if (lt->MaxStrength < 350) lt->MaxStrength = 350;
+#ifdef FIXIT_CSII
+			UnitTypeClass * ct  = (UnitTypeClass *)&UnitTypeClass::As_Reference(UNIT_CHRONOTANK);
+			if (ct->Cost > 1800) ct->Cost = 1800;
+#endif
+		}
+
+#ifdef FIXIT_PHASETRANSPORT
+		UnitTypeClass * phase = (UnitTypeClass *)&UnitTypeClass::As_Reference(UNIT_PHASE);
+		phase->Ownable = all_mask;
+		phase->Level = 5;            // tech requirement (war factory level)
+		phase->Prerequisite = 0;     // no special building required
+
+		// FACTION CROSSOVER — superweapons were asymmetric: only Soviets
+		// could build Iron Curtain (which also gates the Ion Cannon in
+		// this mod), giving them two superweapons vs Allies' one. Open
+		// both Iron Curtain and Chronosphere to all factions, with
+		// prereq = either tech center. Allies now get Iron Curtain +
+		// Ion Cannon; Soviets get Chronosphere.
+		{
+			BuildingTypeClass * iron = (BuildingTypeClass *)&BuildingTypeClass::As_Reference(STRUCT_IRON_CURTAIN);
+			iron->Ownable      = all_mask;
+			iron->Prerequisite = STRUCTF_ADVANCED_TECH | STRUCTF_SOVIET_TECH;
+
+			BuildingTypeClass * chrn = (BuildingTypeClass *)&BuildingTypeClass::As_Reference(STRUCT_CHRONOSPHERE);
+			chrn->Ownable      = all_mask;
+			chrn->Prerequisite = STRUCTF_ADVANCED_TECH | STRUCTF_SOVIET_TECH;
+		}
+		// Arm the Phase Transport with the Dragon rocket launcher --
+		// gives it real combat punch (+1.5x rocket damage we already
+		// applied), and ensures the top-3 armed-unit picker accepts it.
+		phase->PrimaryWeapon = WeaponTypeClass::As_Pointer(WEAPON_DRAGON);
+		phase->Cost = 1500;
+#endif
+#endif
+	}
+
+	// AI-only: every ~80 seconds, consider layered-defense and economic
+	// rebalancing. Staggered by house ID.
+	if (!IsHuman && (Frame % 1200) == (unsigned)(ID % 1200)) {
+		AI_Rebalance();
+	}
+
+	// ATTACK_PREP_PROTOCOL: every ~20 seconds, evaluate force ratio vs
+	// designated enemy and decide whether to launch or keep stockpiling.
+	if (!IsHuman && (Frame % 300) == (unsigned)((ID + 150) % 300)) {
+		AI_Attack_Prep();
+	}
+
+	// SQUAD_PROTOCOL disabled -- conflicting with geofence/jam breaker in
+	// practice. Function AI_Squad_Up() is retained but unused for now.
+
+	// DEMO_TRUCK_PROTOCOL: every ~8 seconds, send any owned demo trucks on
+	// a suicide run at the enemy's highest-value building.
+	if (!IsHuman && (Frame % 120) == (unsigned)((ID + 30) % 120)) {
+		AI_Demo_Trucks();
+	}
+
+	// RECOVERY_PROTOCOL: if we lost all refineries and can't afford a new
+	// one, liquidate buildings aggressively to fund a rebuild. Runs every
+	// ~10 sec for fast economic recovery.
+	if (!IsHuman && (Frame % 150) == (unsigned)((ID + 30) % 150)) {
+		AI_Recovery();
+	}
+
+	// Decay zone attack pressure -- once per ~30 seconds, drop each
+	// zone's pressure by 10% so old attacks fade.
+	if ((Frame % 450) == (unsigned)((ID + 90) % 450)) {
+		for (int z = 0; z < ZONE_COUNT; z++) {
+			ZoneAttackPressure[z] = (ZoneAttackPressure[z] * 9) / 10;
+		}
+	}
+
+	// REACTIVE_DEFENSE: every ~5 seconds, scan for enemies near our
+	// buildings and recall idle defenders to engage.
+	if (!IsHuman && (Frame % 75) == (unsigned)((ID + 15) % 75)) {
+		AI_Reactive_Defense();
+	}
+
+	// AIR_STRIKE: every ~10 seconds, send any ready aircraft at the
+	// current strategic target instead of letting them idle on the pad.
+	if (!IsHuman && (Frame % 150) == (unsigned)((ID + 50) % 150)) {
+		AI_Air_Strike();
+	}
+
+	// WHITE_FLAG / COLLAPSE_TRIGGER: forfeit by fire-sale when the house
+	// is genuinely unrecoverable. Conditions (ALL must hold):
+	//   - no money to rebuild anything ($400 floor)
+	//   - no harvesters (no income coming)
+	//   - no construction yard (can't build new structures)
+	//   - no combat units (CurUnits minus harvesters/MCV — already 0 here
+	//     since harvesters are 0 and MCV requires CY anyway, so we just
+	//     check CurUnits == 0 and CurInfantry == 0)
+	// Sells everything and sends any survivors hunting for a kill before
+	// dying. The WF check was previously required but a house with WF and
+	// nothing else is just as dead — removing it lets the AI concede
+	// faster instead of dragging out a lost game.
+	int combat_units = (int)CurUnits + (int)CurInfantry;
+	if (!IsHuman && IsStarted && CurBuildings > 0 &&
+	    UQuantity[UNIT_HARVESTER] == 0 &&
+	    BQuantity[STRUCT_CONST] == 0 &&
+	    combat_units == 0 &&
+	    Available_Money() < 400) {
+		Fire_Sale();
+		Do_All_To_Hunt();
+	}
+
+	// TECH_RETIRE: once faction superweapons are built, the tech center
+	// has served its prerequisite role and can be sold. Allies get MSLO +
+	// Chronosphere; Soviets get MSLO + Iron Curtain. Only one of Chrono /
+	// Iron exists per side, so accept either alongside the silo.
+	if (!IsHuman && (Frame % 900) == (unsigned)(ID % 900)) {
+		bool has_msl  = (BQuantity[STRUCT_MSLO] > 0);
+		bool has_side = (BQuantity[STRUCT_CHRONOSPHERE] > 0 || BQuantity[STRUCT_IRON_CURTAIN] > 0);
+		if (has_msl && has_side) {
+			BuildingClass * t = Find_Building(STRUCT_ADVANCED_TECH);
+			if (t == NULL) t = Find_Building(STRUCT_SOVIET_TECH);
+			if (t != NULL) {
+				t->IsSurvivorless = true;
+				t->Sell_Back(1);
+			}
+		}
 	}
 
 	/*
@@ -1435,73 +3993,62 @@ void HouseClass::Super_Weapon_Handler(void)
 	**	being destroyed is a good example of this.  Having fired the satellite
 	** is another good example, because it's a one-shot item.
 	*/
-	if (SuperWeapon[SPC_GPS].Is_Present()) {
-		if (!(ActiveBScan & STRUCTF_ADVANCED_TECH) || IsGPSActive || IsDefeated) {
-			/*
-			**	Remove the missile capability when there is no advanced tech facility.
-			*/
-			if (SuperWeapon[SPC_GPS].Remove()) {
-				if (this == PlayerPtr) Map.Column[1].Flag_To_Redraw();
-				IsRecalcNeeded = true;
-			}
-		} else {
-			/*
-			** Auto-fire the GPS satellite if it's charged up.
-			*/
-			if (SuperWeapon[SPC_GPS].Is_Ready()) {
-				SuperWeapon[SPC_GPS].Discharged(this == PlayerPtr);
-				if (SuperWeapon[SPC_GPS].Remove()) {
-					if (this == PlayerPtr) Map.Column[1].Flag_To_Redraw();
-				}
-				IsRecalcNeeded = true;
-				for (int index = 0; index < Buildings.Count(); index++) {
-					BuildingClass * bldg = Buildings.Ptr(index);
-					if (*bldg == STRUCT_ADVANCED_TECH && bldg->House == this) {
-						bldg->HasFired = true;
-						bldg->Assign_Mission(MISSION_MISSILE);
-						break;
-					}
-				}
+	/*
+	** ION CANNON (repurposed GPS slot) -- requires Iron Curtain built.
+	** Auto-fires for AI; click-target for the human player. If the
+	** Iron Curtain is destroyed, remove the ability.
+	*/
+	if (BQuantity[STRUCT_IRON_CURTAIN] == 0 && SuperWeapon[SPC_GPS].Is_Present()) {
+		SuperWeapon[SPC_GPS].Remove();
+		if (this == PlayerPtr) Map.Column[1].Flag_To_Redraw();
+		IsRecalcNeeded = true;
+	}
+	if (!IsDefeated && BQuantity[STRUCT_IRON_CURTAIN] > 0) {
+		if (!SuperWeapon[SPC_GPS].Is_Present()) {
+			SuperWeapon[SPC_GPS].Enable(false, this == PlayerPtr, false);
+			if (Session.Type == GAME_GLYPHX_MULTIPLAYER) {
+				if (IsHuman) Sidebar_Glyphx_Add(RTTI_SPECIAL, SPC_GPS, this);
+			} else if (this == PlayerPtr) {
+				Map.Add(RTTI_SPECIAL, SPC_GPS);
+				Map.Column[1].Flag_To_Redraw();
 			}
 		}
-	} else {
-		/*
-		**	If there is no GPS satellite present, but there is a GPS satellite
-		**	facility available, then make the GPS satellite available as well.
-		*/
-		if ((ActiveBScan & STRUCTF_ADVANCED_TECH) != 0 &&
-			!IsGPSActive &&
-			Control.TechLevel >= Rule.GPSTechLevel &&
-			(IsHuman || IQ >= Rule.IQSuperWeapons)) {
 
-			bool canfire = false;
-			for (int index = 0; index < Buildings.Count(); index++) {
-				BuildingClass * bldg = Buildings.Ptr(index);
-				if (*bldg == STRUCT_ADVANCED_TECH && bldg->House == this && !bldg->IsInLimbo) {
-					if (!bldg->HasFired) {
-						canfire = true;
-						break;
-					}
+		// Auto-fire ONLY for AI houses. Human player gets the click-
+		// target sidebar icon (handled via SPC_GPS in Place_Special_Blast
+		// + cursor + click hooks in DISPLAY.CPP).
+		if (!IsHuman && SuperWeapon[SPC_GPS].Is_Ready()) {
+			TARGET strike_target = Choose_Strategic_Target();
+			if (Target_Legal(strike_target)) {
+				LLMAdvisor_Log("ION_CANNON_FIRE h=%d firing at target", ID);
+				COORDINATE strike_coord = ::As_Coord(strike_target);
+				CELL strike_cell = Coord_Cell(strike_coord);
+
+				// Procedural beam: spawn a vertical column of fire
+				// animations descending toward the target, then a final
+				// impact blast. Looks like a sustained energy strike.
+				// ION CANNON beam: tesla electrocution effect at the
+				// impact (vertical lightning bolt) plus an atom-blast
+				// impact, plus stacked muzzle flashes around the cell.
+				new AnimClass(ANIM_ELECT_DIE, strike_coord);
+				new AnimClass(ANIM_ATOM_BLAST, strike_coord);
+				for (int step = 0; step < 3; step++) {
+					COORDINATE c = Coord_Scatter(strike_coord, CELL_LEPTON_W, true);
+					new AnimClass(ANIM_MUZZLE_FLASH, c);
 				}
-			}
 
-			if (canfire) {
-				SuperWeapon[SPC_GPS].Enable(false, this == PlayerPtr, Power_Fraction() < 1);
+				// Heavy single-cell HE damage.
+				Explosion_Damage(strike_coord, 400, NULL, WARHEAD_HE);
 
-				/*
-				**	Flag the sidebar to be redrawn if necessary.
-				*/
-				// Add to Glyphx multiplayer sidebar. ST - 8/7/2019 10:13AM
-				if (Session.Type == GAME_GLYPHX_MULTIPLAYER) {
-					if (IsHuman) {
-						Sidebar_Glyphx_Add(RTTI_SPECIAL, SPC_GPS, this);
-					}
-				} else {
-					if (this == PlayerPtr) {
-						Map.Add(RTTI_SPECIAL, SPC_GPS);
-						Map.Column[1].Flag_To_Redraw();
-					}
-				}
+				// Reveal the impact area.
+				Map.Sight_From(strike_cell, 6, this, false);
+				// Ion cannon sound: tesla zap (the beam) + a long muffled
+				// kaboom (the impact).
+				Sound_Effect(VOC_TESLA_ZAP, strike_coord);
+				Sound_Effect(VOC_KABOOM1, strike_coord);
+
+				SuperWeapon[SPC_GPS].Discharged(this == PlayerPtr);
+				IsRecalcNeeded = true;
 			}
 		}
 	}
@@ -1542,6 +4089,15 @@ void HouseClass::Super_Weapon_Handler(void)
 				}
 				IsRecalcNeeded = true;
 			}
+		} else {
+			/*
+			**	Allow the AI to fire the Chronosphere offensively (teleport
+			**	a Cruiser or Missile Sub into firing range of an enemy
+			**	coast). Ported from AI-Boost2.
+			*/
+			if (SuperWeapon[SPC_CHRONOSPHERE].Is_Ready() && !IsHuman) {
+				Special_Weapon_AI(SPC_CHRONOSPHERE);
+			}
 		}
 	} else {
 		/*
@@ -1554,7 +4110,7 @@ void HouseClass::Super_Weapon_Handler(void)
 //			Control.TechLevel >= Rule.ChronoTechLevel &&
 			(IsHuman || IQ >= Rule.IQSuperWeapons)) {
 
-			SuperWeapon[SPC_CHRONOSPHERE].Enable(false, this == PlayerPtr, Power_Fraction() < 1);
+			SuperWeapon[SPC_CHRONOSPHERE].Enable(false, this == PlayerPtr, IsHuman ? (Power_Fraction() < 1) : false);
 
 			/*
 			**	Flag the sidebar to be redrawn if necessary.
@@ -1594,6 +4150,14 @@ void HouseClass::Super_Weapon_Handler(void)
 				}
 				IsRecalcNeeded = true;
 			}
+		} else {
+			/*
+			**	Allow the AI to fire the Iron Curtain defensively on its own
+			**	MCV or a damaged key structure. Ported from AI-Boost2.
+			*/
+			if (SuperWeapon[SPC_IRON_CURTAIN].Is_Ready() && !IsHuman) {
+				Special_Weapon_AI(SPC_IRON_CURTAIN);
+			}
 		}
 	} else {
 		/*
@@ -1604,7 +4168,7 @@ void HouseClass::Super_Weapon_Handler(void)
 			(ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE || Session.Type != GAME_NORMAL) &&
 			(IsHuman || IQ >= Rule.IQSuperWeapons)) {
 
-			SuperWeapon[SPC_IRON_CURTAIN].Enable(false, this == PlayerPtr, Power_Fraction() < 1);
+			SuperWeapon[SPC_IRON_CURTAIN].Enable(false, this == PlayerPtr, IsHuman ? (Power_Fraction() < 1) : false);
 
 			/*
 			**	Flag the sidebar to be redrawn if necessary.
@@ -1679,6 +4243,7 @@ void HouseClass::Super_Weapon_Handler(void)
 			**	ready and the owner is the computer.
 			*/
 			if (SuperWeapon[SPC_NUCLEAR_BOMB].Is_Ready() && !IsHuman) {
+				LLMAdvisor_Log("NUKE_FIRE h=%d firing nuclear bomb", ID);
 				Special_Weapon_AI(SPC_NUCLEAR_BOMB);
 			}
 		}
@@ -1692,7 +4257,11 @@ void HouseClass::Super_Weapon_Handler(void)
 			((ActLike != HOUSE_USSR && ActLike != HOUSE_UKRAINE) || Session.Type != GAME_NORMAL) &&
 			(IsHuman || IQ >= Rule.IQSuperWeapons)) {
 
-			SuperWeapon[SPC_NUCLEAR_BOMB].Enable(false, this == PlayerPtr, Power_Fraction() < 1);
+			// AI nukes: never suspend on low power. Brownouts are frequent
+			// for AI bases and were freezing the 14-minute cooldown. Human
+			// nukes still respect power (third arg only applies to IsHuman).
+			bool suspend_nuke = IsHuman ? (Power_Fraction() < 1) : false;
+			SuperWeapon[SPC_NUCLEAR_BOMB].Enable(false, this == PlayerPtr, suspend_nuke);
 
 			/*
 			**	Flag the sidebar to be redrawn if necessary.
@@ -2465,6 +5034,34 @@ ProdFailType HouseClass::Begin_Production(RTTIType type, int id)
 	FactoryClass * fptr;
 	TechnoTypeClass const * tech = Fetch_Techno_Type(type, id);
 
+	/*
+	** Hard caps for special units. Block at the production-start gate
+	** (Can_Build is only consulted at sidebar refresh and doesn't stop
+	** rapid icon clicks from queuing extras).
+	*/
+	if (type == RTTI_INFANTRYTYPE && (InfantryType)id == INFANTRY_TANYA) {
+		int n = 0;
+		for (int i = 0; i < Infantry.Count(); i++) {
+			InfantryClass const * inf = Infantry.Ptr(i);
+			if (inf != NULL && !inf->IsInLimbo && inf->Strength > 0 &&
+			    (HouseClass const *)inf->House == this &&
+			    *inf == INFANTRY_TANYA) n++;
+		}
+		if (n >= 2) return(PROD_CANT);
+	}
+#ifdef FIXIT_PHASETRANSPORT
+	if (type == RTTI_UNITTYPE && (UnitType)id == UNIT_PHASE) {
+		int n = 0;
+		for (int i = 0; i < Units.Count(); i++) {
+			UnitClass const * u = Units.Ptr(i);
+			if (u != NULL && !u->IsInLimbo && u->Strength > 0 &&
+			    (HouseClass const *)u->House == this &&
+			    *u == UNIT_PHASE) n++;
+		}
+		if (n >= 2) return(PROD_CANT);
+	}
+#endif
+
 	fptr = Fetch_Factory(type);
 
 	/*
@@ -2648,9 +5245,208 @@ ProdFailType HouseClass::Abandon_Production(RTTIType type)
  * HISTORY:                                                                                    *
  *   06/24/1995 PWG : Created.                                                                 *
  *=============================================================================================*/
+/***********************************************************************************************
+ * HouseClass::AI_Calc_Dynamics -- Ported from AI-Boost2 AI_CalcDynamics.                      *
+ *                                                                                             *
+ *   Refreshes per-tick AI decision state:                                                     *
+ *     - Counts allied / enemy houses, detects FFA mode.                                       *
+ *     - Computes a dynamic IQ boost scaled by the enemy / friendly ratio (outnumbered AIs     *
+ *       play sharper), clamped to AIDynamicBoostIQ[Min|Max].                                  *
+ *     - Scans for human naval production (naval-war mode) and human ground presence.          *
+ *     - Picks a strategy mode once on first invocation (random unless forced via INI).        *
+ *=============================================================================================*/
+void HouseClass::AI_Calc_Dynamics(void)
+{
+	assert(Houses.ID(this) == ID);
+	if (IsHuman) return;
+
+	CountFriendlyHouses = 0;
+	CountEnemyHouses = 0;
+	for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
+		HouseClass const * hptr = HouseClass::As_Pointer(h);
+		if (hptr == NULL || hptr->IsDefeated) continue;
+		if (hptr->CurBuildings == 0) continue;
+		if (hptr == this) continue;
+		if (Is_Ally(h)) {
+			CountFriendlyHouses++;
+		} else {
+			CountEnemyHouses++;
+		}
+	}
+	FFAgame = (CountFriendlyHouses == 0 && CountEnemyHouses > 1);
+
+	int delta = CountEnemyHouses - (CountFriendlyHouses + 1);
+	DynamicIQBoost = 0;
+	if (delta > 2) DynamicIQBoost = 2;
+	else if (delta > 0) DynamicIQBoost = 1;
+	else if (delta < -2) DynamicIQBoost = -2;
+	else if (delta < 0) DynamicIQBoost = -1;
+
+	TotalIQBoost = AIBoost.AIBoostIQLevel;
+	if (AIBoost.AIDynamicBoostEnabled && !FFAgame) {
+		TotalIQBoost += DynamicIQBoost;
+	}
+	if (TotalIQBoost > AIBoost.AIDynamicBoostIQMax) TotalIQBoost = AIBoost.AIDynamicBoostIQMax;
+	if (TotalIQBoost < AIBoost.AIDynamicBoostIQMin) TotalIQBoost = AIBoost.AIDynamicBoostIQMin;
+
+	AIDetectedNavalWar = false;
+	AIDetectedHumanGroundWar = false;
+	for (HousesType h = HOUSE_FIRST; h < HOUSE_COUNT; h++) {
+		HouseClass const * hptr = HouseClass::As_Pointer(h);
+		if (hptr == NULL || hptr->IsDefeated || hptr == this) continue;
+		if (hptr->BQuantity[STRUCT_SUB_PEN] > 0 || hptr->BQuantity[STRUCT_SHIP_YARD] > 0) {
+			AIDetectedNavalWar = true;
+		}
+		if (hptr->IsHuman) {
+			int ground_units = (int)hptr->CurUnits - (int)hptr->UQuantity[UNIT_HARVESTER];
+			if (hptr->BQuantity[STRUCT_WEAP] > 2 || hptr->BQuantity[STRUCT_TENT] > 2 ||
+			    hptr->BQuantity[STRUCT_BARRACKS] > 2 ||
+			    ground_units > AIBoost.AIHumanGroundWarTankTrigger) {
+				AIDetectedHumanGroundWar = true;
+			}
+		}
+	}
+
+	if (AIBoostStrategyMode == AI_STRATEGY_NAVAL_RUSH ||
+	    AIBoostStrategyMode == AI_STRATEGY_NAVAL_MIX) {
+		AIDetectedNavalWar = true;
+	}
+	if (!AIDetectedNavalWar) AIDetectedHumanGroundWar = true;
+
+	if (!AIBoostStrategyChosen) {
+		AIBoostStrategyChosen = true;
+		if (AIBoost.AIForcedStrategyMode >= 0 &&
+		    AIBoost.AIForcedStrategyMode < AI_STRATEGY_COUNT) {
+			AIBoostStrategyMode = AIBoost.AIForcedStrategyMode;
+		} else {
+			AIBoostStrategyMode = Random_Pick(0, AI_STRATEGY_COUNT - 1);
+		}
+	}
+}
+
+
 void HouseClass::Special_Weapon_AI(SpecialWeaponType id)
 {
 	assert(Houses.ID(this) == ID);
+
+	/*
+	**	Chronosphere is offensive: teleport a Cruiser or Missile Sub onto a
+	**	water cell within firing range of an enemy coastal building. Ported
+	**	from AI-Boost2 (MCV-to-second-base branch omitted — this mod keeps
+	**	AI to a single Construction Yard).
+	*/
+	if (id == SPC_CHRONOSPHERE) {
+		if (!Percent_Chance(AIBoost.AISuperWeaponFirePercent)) return;
+		if (VQuantity[VESSEL_CA] == 0 && VQuantity[VESSEL_MISSILESUB] == 0) return;
+
+		VesselClass * shipToJump = NULL;
+		int desiredRangeCells = 0;
+		for (int vi = 0; vi < Vessels.Count(); vi++) {
+			VesselClass * v = Vessels.Ptr(vi);
+			if (v == NULL || v->IsInLimbo || (HouseClass *)v->House != this || v->Strength <= 0) continue;
+			if (*v == VESSEL_CA) {
+				shipToJump = v;
+				desiredRangeCells = 18;
+				break;
+			}
+			if (*v == VESSEL_MISSILESUB && shipToJump == NULL) {
+				shipToJump = v;
+				desiredRangeCells = 10;
+			}
+		}
+		if (shipToJump == NULL) return;
+
+		CELL best_water_cell = -1;
+		int best_dist = 0x7FFFFFFF;
+		for (int bi = 0; bi < Buildings.Count(); bi++) {
+			BuildingClass * building = Buildings.Ptr(bi);
+			if (building == NULL || building->IsInLimbo || building->Strength <= 0) continue;
+			if (building->House->Is_Ally(this)) continue;
+
+			COORDINATE bcoord = building->Center_Coord();
+			CELL bcell = Coord_Cell(bcoord);
+			for (int dy = -desiredRangeCells; dy <= desiredRangeCells; dy++) {
+				for (int dx = -desiredRangeCells; dx <= desiredRangeCells; dx++) {
+					int cx = Cell_X(bcell) + dx;
+					int cy = Cell_Y(bcell) + dy;
+					if (cx < 0 || cy < 0 || cx >= MAP_CELL_W || cy >= MAP_CELL_H) continue;
+					CELL cell = XY_Cell(cx, cy);
+					if (Map[cell].Land_Type() != LAND_WATER) continue;
+					int d = ::Distance(bcoord, Cell_Coord(cell)) / CELL_LEPTON_W;
+					if (d > desiredRangeCells) continue;
+					if (d < best_dist) {
+						CELL landing = Map.Nearby_Location(cell, SPEED_FLOAT, -1, MZONE_WATER, false);
+						if (landing != 0) {
+							best_dist = d;
+							best_water_cell = landing;
+						}
+					}
+				}
+			}
+			if (best_water_cell != -1) break;
+		}
+
+		if (best_water_cell != -1) {
+			Place_Special_Blast(SPC_CHRONOSPHERE, Coord_Cell(shipToJump->Center_Coord()));
+			Place_Special_Blast(SPC_CHRONO2, best_water_cell);
+			shipToJump->Teleport_To(best_water_cell);
+		}
+		return;
+	}
+
+	/*
+	**	Iron Curtain is defensive: protect own MCV if damaged, else the most
+	**	valuable damaged friendly structure. Ported from AI-Boost2.
+	*/
+	if (id == SPC_IRON_CURTAIN) {
+		if (!Percent_Chance(AIBoost.AISuperWeaponFirePercent)) return;
+
+		UnitClass * unittoprotect = NULL;
+
+		if (UQuantity[UNIT_MCV] > 0) {
+			for (int UnitIndex = 0; UnitIndex < Units.Count(); UnitIndex++) {
+				UnitClass * u = Units.Ptr(UnitIndex);
+				if (u != NULL && !u->IsInLimbo && u->Strength > 0 && u->House == this) {
+					if (*u == UNIT_MCV && u->Health_Ratio() <= Rule.ConditionYellow && u->IsTickedOff) {
+						unittoprotect = u;
+						break;
+					}
+				}
+			}
+		}
+
+		if (unittoprotect) {
+			CELL cell = Coord_Cell(unittoprotect->Center_Coord());
+			Place_Special_Blast(SPC_IRON_CURTAIN, cell);
+			return;
+		}
+
+		BuildingClass * buildingtoprotect = NULL;
+		static StructType const _protect_order[] = {
+			STRUCT_CONST,
+			STRUCT_CHRONOSPHERE, STRUCT_IRON_CURTAIN, STRUCT_MSLO,
+			STRUCT_WEAP,
+			STRUCT_REFINERY, STRUCT_ADVANCED_POWER,
+		};
+		for (int tier = 0; tier < (int)ARRAY_SIZE(_protect_order) && !buildingtoprotect; tier++) {
+			StructType want = _protect_order[tier];
+			for (int BuildingIndex = 0; BuildingIndex < Buildings.Count(); BuildingIndex++) {
+				BuildingClass * b = Buildings.Ptr(BuildingIndex);
+				if (b != NULL && !b->IsInLimbo && b->Strength > 0 && b->House == this) {
+					if (*b == want && b->Health_Ratio() <= Rule.ConditionYellow && b->IsTickedOff) {
+						buildingtoprotect = b;
+						break;
+					}
+				}
+			}
+		}
+
+		if (buildingtoprotect) {
+			CELL cell = Coord_Cell(buildingtoprotect->Center_Coord());
+			Place_Special_Blast(SPC_IRON_CURTAIN, cell);
+		}
+		return;
+	}
 
 	/*
 	** Loop through all of the building objects on the map
@@ -2715,6 +5511,37 @@ bool HouseClass::Place_Special_Blast(SpecialWeaponType id, CELL cell)
 	BuildingClass * launchsite = 0;
 	AnimClass * anim = 0;
 	switch (id) {
+		case SPC_GPS:
+			// ION CANNON click-target strike at the player-selected cell.
+			if (SuperWeapon[SPC_GPS].Is_Ready()) {
+				COORDINATE strike_coord = Cell_Coord(cell);
+
+				int const BEAM_HEIGHT = 6;
+				for (int step = 0; step < BEAM_HEIGHT; step++) {
+					COORDINATE c = strike_coord;
+					int dy_lep = -CELL_LEPTON_H * (BEAM_HEIGHT - step);
+					c = XY_Coord(Coord_X(c), Coord_Y(c) + dy_lep);
+					new AnimClass(ANIM_FIRE_MED, c);
+				}
+				new AnimClass(ANIM_ATOM_BLAST, strike_coord);
+
+				Explosion_Damage(strike_coord, 400, NULL, WARHEAD_HE);
+				Map.Sight_From(cell, 6, this, false);
+				// Ion cannon sound: tesla zap (the beam) + a long muffled
+				// kaboom (the impact).
+				Sound_Effect(VOC_TESLA_ZAP, strike_coord);
+				Sound_Effect(VOC_KABOOM1, strike_coord);
+
+				if (this == PlayerPtr) {
+					Map.IsTargettingMode = SPC_NONE;
+				}
+				SuperWeapon[SPC_GPS].Discharged(this == PlayerPtr);
+				IsRecalcNeeded = true;
+				fired = true;
+				what = "ION";
+			}
+			break;
+
 		case SPC_SONAR_PULSE:
 			// Automatically discharge the sonar pulse and uncloak all subs.
 			if (SuperWeapon[SPC_SONAR_PULSE].Is_Ready()) {
@@ -3881,7 +6708,16 @@ void HouseClass::MPlayer_Defeated(void)
 	**	- Find all players' indices in the Session.Score array
 	**	- Tally up scores for this game
 	*/
-	if (num_alive == 1 || num_humans == 0) {
+	// AI-ONLY / SPECTATOR MODE: don't end the game when num_humans==0.
+	// In AIOnlyMode the player's house is flipped to AI (IsHuman=false),
+	// so that count is always zero — without this guard the game would
+	// end immediately. Only terminate when a true "one faction left"
+	// condition fires (num_alive==1). Lets the player spectate the AIs
+	// fight to the end. Manual ESC quit still works.
+	bool end_now = (num_alive == 1);
+	if (!AIBoost.AIOnlyMode && num_humans == 0) end_now = true;
+
+	if (end_now) {
 		if (PlayerPtr->IsDefeated) {
 			PlayerLoses = true;
 		} else {
@@ -4641,12 +7477,150 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 	}
 
 	/*
-	**	Now that each zone has been given a desirability rating, find the zone
-	**	with the greatest value and try to place the building in that zone.
+	**	For defensive buildings, weight perimeter zones by their EXPOSURE
+	**	to the open map. A zone is exposed if many cells in its perimeter
+	**	sector are passable terrain. Sample multiple radii and an arc
+	**	spread so partial-terrain zones score correctly. Off-map cells
+	**	count as blocked.
 	*/
-	ZoneType zone = Random_Pick(ZONE_FIRST, ZONE_WEST);
+	bool zone_blocked[ZONE_COUNT];
+	for (int zb = 0; zb < ZONE_COUNT; zb++) zone_blocked[zb] = false;
+
+	if ((antiair || antiarmor || antiinfantry) && Center != 0 && Radius > 0) {
+		for (z = ZONE_NORTH; z <= ZONE_WEST; z++) {
+			DirType dir = DIR_N;
+			switch (z) {
+				case ZONE_NORTH: dir = DIR_N; break;
+				case ZONE_EAST:  dir = DIR_E; break;
+				case ZONE_SOUTH: dir = DIR_S; break;
+				case ZONE_WEST:  dir = DIR_W; break;
+				default: break;
+			}
+
+			int passable = 0;
+			int sampled  = 0;
+			// Sample at multiple radii and across a small arc.
+			for (int r = Radius * 2; r <= Radius * 5; r += CELL_LEPTON_W * 2) {
+				for (int da = -48; da <= 48; da += 16) {
+					DirType actual = (DirType)(((int)dir + da) & 0xFF);
+					COORDINATE probe = Coord_Move(Center, actual, r);
+					CELL c = Coord_Cell(probe);
+					sampled++;
+					if (!Map.In_Radar(c)) continue;   // off-map = blocked
+					LandType lt = Map[c].Land_Type();
+					if (lt == LAND_CLEAR || lt == LAND_ROAD || lt == LAND_BEACH) {
+						passable++;
+					}
+				}
+			}
+			int exposure = (sampled > 0) ? (passable * 100 / sampled) : 0;
+
+			// Strict cutoff: zones less than 40% exposed are flat-out
+			// rejected for defenses regardless of under-defense rating.
+			if (exposure < 40) {
+				zonerating[z] = 0;
+				zone_blocked[z] = true;
+			} else {
+				zonerating[z] = (zonerating[z] * exposure) / 100;
+				if (zonerating[z] == 0) zonerating[z] = exposure;  // floor based on exposure
+				// Add attack-pressure weight: zones we've actually been
+				// attacked in get prioritized for new defenses.
+				zonerating[z] += ZoneAttackPressure[z];
+			}
+		}
+
+		// THREAT VECTOR — score zones by which face enemies. An enemy
+		// sitting north of our base is going to attack from the north;
+		// putting defenses on the south is wasted. Sum each enemy's
+		// military power weighted by the direction they're in relative
+		// to our Center. Boost the zone scores proportionally.
+		{
+			int my_cx = Cell_X(Coord_Cell(Center));
+			int my_cy = Cell_Y(Coord_Cell(Center));
+			int threat[4] = {0,0,0,0};  // N, E, S, W matching ZONE_NORTH..ZONE_WEST
+
+			for (int hi = 0; hi < Houses.Count(); hi++) {
+				HouseClass const * eh = Houses.Ptr(hi);
+				if (eh == NULL || !eh->IsActive) continue;
+				if (eh == this) continue;
+				if (Is_Ally(eh)) continue;
+				if (eh->Center == 0) continue;
+				HousesType slot = eh->Class->House;
+				if (slot == HOUSE_NEUTRAL || slot == HOUSE_JP) continue;
+
+				int ex = Cell_X(Coord_Cell(eh->Center));
+				int ey = Cell_Y(Coord_Cell(eh->Center));
+				int dx = ex - my_cx;
+				int dy = ey - my_cy;
+				int adx = (dx < 0) ? -dx : dx;
+				int ady = (dy < 0) ? -dy : dy;
+				if (adx == 0 && ady == 0) continue;
+
+				// Use actual military_power (HP + firepower*3) so a
+				// Mammoth hoard weights more than a Light Tank swarm
+				// of the same count. Scan the enemy's units + buildings
+				// to compute it inline (cheap — only runs when a
+				// defensive placement is being picked).
+				int mp_hp = 0, mp_fp = 0;
+				for (int ui2 = 0; ui2 < Units.Count(); ui2++) {
+					UnitClass const * u = Units.Ptr(ui2);
+					if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+					if ((HouseClass const *)u->House != eh) continue;
+					UnitType ut = *u;
+					if (ut == UNIT_HARVESTER || ut == UNIT_MCV) continue;
+					mp_hp += (int)u->Class->MaxStrength;
+					if (u->Class->PrimaryWeapon != NULL) mp_fp += u->Class->PrimaryWeapon->Attack;
+				}
+				int weight = mp_hp + mp_fp * 3;
+				if (weight < 100) weight = 100;
+
+				// Direction bucket (N/E/S/W). Diagonals split.
+				if (adx > ady) {
+					if (dx > 0) threat[1] += weight;  // enemy east
+					else        threat[3] += weight;  // enemy west
+				} else if (ady > adx) {
+					if (dy > 0) threat[2] += weight;  // enemy south
+					else        threat[0] += weight;  // enemy north
+				} else {
+					int half = (weight + 1) / 2;
+					if (dx > 0) threat[1] += half; else threat[3] += half;
+					if (dy > 0) threat[2] += half; else threat[0] += half;
+				}
+			}
+			// Apply threat weights to non-blocked zones. Scale: each 100
+			// armor points in a direction adds ~100 to that zone's rating,
+			// enough to dominate when a real threat exists.
+			int idx = 0;
+			for (z = ZONE_NORTH; z <= ZONE_WEST; z++) {
+				if (!zone_blocked[z]) {
+					zonerating[z] += threat[idx] / 10;
+				}
+				idx++;
+			}
+		}
+	}
+
+	/*
+	**	Pick zone. Non-defensive buildings ALWAYS go to ZONE_CORE so the
+	**	base stays compact -- previous random pick across all zones was a
+	**	major sprawl source. Defenses use the rating-driven pick across
+	**	non-blocked perimeter zones (or CORE as last fallback).
+	*/
+	bool is_defense = (antiair || antiarmor || antiinfantry);
+	ZoneType zone = ZONE_CORE;
+	if (is_defense) {
+		ZoneType candidates[ZONE_COUNT];
+		int candidate_count = 0;
+		for (z = ZONE_NORTH; z <= ZONE_WEST; z++) {
+			if (!zone_blocked[z]) candidates[candidate_count++] = z;
+		}
+		if (candidate_count > 0) {
+			zone = candidates[Random_Pick(0, candidate_count - 1)];
+		}
+	}
 	int largest = 0;
 	for (z = ZONE_FIRST; z < ZONE_COUNT; z++) {
+		if (zone_blocked[z]) continue;
 		if (zonerating[z] > largest) {
 			zone = z;
 			largest = zonerating[z];
@@ -4660,11 +7634,14 @@ COORDINATE HouseClass::Find_Build_Location(BuildingClass * building) const
 
 	/*
 	**	Could not build in preferred zone, so try building in any zone.
+	**	For defensive buildings, skip zones we already determined to be
+	**	terrain/edge-blocked so we don't dump turrets facing nothing.
 	*/
 	static ZoneType _zones[] = {ZONE_CORE, ZONE_NORTH, ZONE_SOUTH, ZONE_EAST, ZONE_WEST};
 	int start = Random_Pick(0, ARRAY_SIZE(_zones)-1);
 	for (int zz = 0; zz < ARRAY_SIZE(_zones); zz++) {
 		ZoneType tryzone = _zones[(zz + start) % ARRAY_SIZE(_zones)];
+		if (zone_blocked[tryzone]) continue;
 		zcell = Find_Cell_In_Zone(building, tryzone);
 		if (zcell) return(zcell);
 	}
@@ -4779,7 +7756,13 @@ void HouseClass::Recalc_Center(void)
 					radius += Distance(Center, b->Center_Coord());
 				}
 			}
-			Radius = max(radius / count, 2 * CELL_LEPTON_W);
+			// Cap base radius to keep zones tight. Without this cap,
+			// outlying buildings inflate Radius which expands all the
+			// perimeter zone targets outward -> runaway sprawl.
+			int avg_radius = radius / count;
+			int const RADIUS_CAP = 6 * CELL_LEPTON_W;   // 6 cells
+			if (avg_radius > RADIUS_CAP) avg_radius = RADIUS_CAP;
+			Radius = max(avg_radius, 2 * CELL_LEPTON_W);
 
 			/*
 			**	Determine the relative strength of each base defense zone.
@@ -4824,6 +7807,16 @@ int HouseClass::Expert_AI(void)
 {
 	assert(Houses.ID(this) == ID);
 
+	// Refresh AI-Boost2 per-tick dynamic state (FFA flag, IQ boost,
+	// naval-war detection, strategy mode) before any decision downstream.
+	AI_Calc_Dynamics();
+
+	// Apply the IQ boost on top of the base IQ (clamped to engine legal range).
+	// Restored via re-read each tick since AI_Calc_Dynamics runs first.
+	IQ = Control.IQ + TotalIQBoost;
+	if (IQ < 0) IQ = 0;
+	if (IQ > Rule.MaxIQ) IQ = Rule.MaxIQ;
+
 	BuildingClass * b = 0;
 	bool stop = false;
 	int time = TICKS_PER_SECOND * 10;
@@ -4846,7 +7839,12 @@ int HouseClass::Expert_AI(void)
 	**	enemy that is closest is picked. However, don't pick an enemy if the
 	**	base has not been established yet.
 	*/
-	if (ActiveBScan && Center && Attack == 0) {
+	// Re-pick Enemy even when Attack timer > 0 if we don't have one. The
+	// original gate (`Attack == 0`) meant Enemy stayed HOUSE_NONE after a
+	// defeated rival for however long the attack timer takes to drain,
+	// causing power-heavy houses (USSR Mammoth hoards) to idle with no
+	// one to fight.
+	if (ActiveBScan && Center && (Attack == 0 || Enemy == HOUSE_NONE)) {
 		int close = 0;
 		HousesType enemy = HOUSE_NONE;
 		int maxunit = 0;
@@ -4899,13 +7897,14 @@ int HouseClass::Expert_AI(void)
 				value += h->UnitsKilled[Class->House];
 
 				/*
-				**	Factor in the relative sizes of the bases. An enemy that has a
-				**	larger base will be considered a bigger threat. Conversely, a
-				**	smaller base is considered a lesser threat.
+				**	"Cull the weak" protocol: prefer enemies that are SMALLER
+				**	than us. A wounded opponent is more winnable than an
+				**	equally-matched one, and crushing them removes a full
+				**	player from the board.
 				*/
-				value += h->CurUnits - CurUnits;
-				value += h->CurBuildings - CurBuildings;
-				value += (h->CurInfantry - CurInfantry)/4;
+				value += (CurUnits - h->CurUnits);
+				value += (CurBuildings - h->CurBuildings) * 2;
+				value += (CurInfantry - h->CurInfantry)/4;
 
 				/*
 				**	Whoever last attacked is given a little more priority as
@@ -5149,13 +8148,44 @@ UrgencyType HouseClass::Check_Build_Power(void) const
 UrgencyType HouseClass::Check_Build_Defense(void) const
 {
 	assert(Houses.ID(this) == ID);
+	if (IsHuman) return URGENCY_NONE;
 
-	/*
-	**	This routine determines what urgency level that base defense
-	**	should be given. The more vulnerable the base is, the higher
-	**	the urgency this routine should return.
-	*/
-	return(URGENCY_NONE);
+	// Can't build defenses without a CY. Don't waste cycles on it.
+	if (BQuantity[STRUCT_CONST] == 0) return URGENCY_NONE;
+
+	// Count current defensive structures of ALL types.
+	int defenses = (int)BQuantity[STRUCT_PILLBOX] + (int)BQuantity[STRUCT_CAMOPILLBOX]
+	             + (int)BQuantity[STRUCT_TURRET]  + (int)BQuantity[STRUCT_FLAME_TURRET]
+	             + (int)BQuantity[STRUCT_TESLA]   + (int)BQuantity[STRUCT_SAM]
+	             + (int)BQuantity[STRUCT_AAGUN];
+
+	// LLM override: if advice says BUILD_DEFENSES, force high urgency.
+	LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+	bool fresh = (adv.ReceivedTickMs != 0 &&
+	              (GetTickCount() - adv.ReceivedTickMs) < 45000);
+	if (fresh && adv.Strategy == AISTRAT_BUILD_DEFENSES) {
+		return URGENCY_CRITICAL;
+	}
+
+	// Baseline urgency ladder: fewer defenses + more valuable base
+	// raises urgency. A house with a CY, refineries, tech but 0 defenses
+	// is a sitting duck — auto-build even without LLM input.
+	int base_value = (int)BQuantity[STRUCT_CONST] * 3
+	               + (int)BQuantity[STRUCT_REFINERY] * 2
+	               + (int)BQuantity[STRUCT_WEAP]
+	               + (int)BQuantity[STRUCT_ADVANCED_TECH] * 2
+	               + (int)BQuantity[STRUCT_SOVIET_TECH] * 2
+	               + (int)BQuantity[STRUCT_MSLO] * 3;
+
+	// Under attack? Push urgency higher.
+	bool under_attack = (LATime + TICKS_PER_MINUTE > Frame);
+
+	if (defenses == 0 && base_value >= 5) return URGENCY_CRITICAL;
+	if (defenses < 2 && base_value >= 8) return URGENCY_HIGH;
+	if (defenses < 4 && under_attack)    return URGENCY_HIGH;
+	if (defenses < 6 && base_value >= 12) return URGENCY_MEDIUM;
+	if (defenses < 3)                    return URGENCY_LOW;
+	return URGENCY_NONE;
 }
 
 
@@ -5288,34 +8318,802 @@ UrgencyType HouseClass::Check_Raise_Power(void) const
 }
 
 
+/***********************************************************************************************
+ * HouseClass::Choose_Strategic_Target -- Pick an enemy building to focus this attack on.      *
+ *                                                                                             *
+ *    Computes a single high-value enemy building to direct the next attack wave at. Policy:   *
+ *    if the enemy leans heavily on powered defenses (tesla, SAM, AA gun), cutting their       *
+ *    power cripples the defense -- so target power plants first. Otherwise fall back to a     *
+ *    priority ladder of HVTs (CY -> superweapons -> tech centers -> war factory -> refinery). *
+ *=============================================================================================*/
+/***********************************************************************************************
+ * HouseClass::Choose_Strategic_Target -- Pick enemy building to focus attack on.              *
+ *                                                                                             *
+ *    Two-step decision:                                                                       *
+ *    1. Score each of the enemy's four perimeter zones (N/S/E/W) by the firepower of the      *
+ *       defensive buildings in it. Tesla coils only contribute if the enemy's power grid      *
+ *       is actually positive (powered-off coils are inert). This identifies the weakest       *
+ *       approach vector into the enemy base.                                                  *
+ *    2. When ranking candidate HVTs (power plants if enemy is tesla-heavy, otherwise          *
+ *       CY -> superweapon -> tech -> factory -> refinery), prefer targets that sit in the     *
+ *       weakest zone. Pathfinding from our base to that target naturally routes through       *
+ *       the softest defensive arc.                                                            *
+ *=============================================================================================*/
+TARGET HouseClass::Choose_Strategic_Target(void) const
+{
+	// STALEMATE BREAKER — if no house has been eliminated in the last
+	// 20 game-minutes AND only 2-3 houses remain, switch target priority
+	// to economy (REFINERY > HARVESTER > POWER). Starve the opponent's
+	// rebuild cycle instead of punching through turrets endlessly.
+	// Tracks last elimination frame via a static that MPlayer_Defeated updates.
+	{
+		static unsigned long s_last_elim_frame = 0;
+
+		// Detect recent eliminations by scanning for newly-defeated houses.
+		// Cheap: just check if any active house has IsDefeated=true and
+		// fewer buildings than last check. Actually simpler: count alive.
+		int alive_count = 0;
+		static int s_prev_alive = 99;
+		for (int hi = 0; hi < Houses.Count(); hi++) {
+			HouseClass const * eh = Houses.Ptr(hi);
+			if (eh == NULL || !eh->IsActive) continue;
+			HousesType slot = eh->Class->House;
+			if (slot == HOUSE_NEUTRAL || slot == HOUSE_JP ||
+			    slot == HOUSE_GOOD    || slot == HOUSE_BAD) continue;
+			if (eh->IsDefeated) continue;
+			if (eh->CurBuildings == 0 && eh->CurUnits == 0 && eh->CurInfantry == 0) continue;
+			alive_count++;
+		}
+		if (alive_count < s_prev_alive && s_prev_alive < 99) {
+			s_last_elim_frame = (unsigned long)Frame;
+		}
+		s_prev_alive = alive_count;
+
+		bool stalemate = (alive_count <= 3) &&
+		                 ((unsigned long)Frame - s_last_elim_frame > 18000) &&  // 20 game-min
+		                 ((unsigned long)Frame > 27000);  // at least 30 min into game
+
+		if (stalemate && Enemy != HOUSE_NONE) {
+			HouseClass const * enemy = HouseClass::As_Pointer(Enemy);
+			if (enemy != NULL) {
+				LLMAdvisor_Log("STALEMATE_BREAKER h=%d targeting economy (alive=%d, no elim for %lu frames)",
+					ID, alive_count, (unsigned long)Frame - s_last_elim_frame);
+
+				// Priority: REFINERY first (kills income), then POWER
+				// (kills Tesla/production speed), then HARVESTER (mobile
+				// economic target). Fall through to normal ladder if none.
+				auto pick_econ = [&](StructType const * types, int n) -> TARGET {
+					BuildingClass * best = NULL;
+					int best_dist = 0x7FFFFFFF;
+					for (int bi = 0; bi < Buildings.Count(); bi++) {
+						BuildingClass * b = Buildings.Ptr(bi);
+						if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+						if ((HouseClass const *)b->House == this) continue;
+						if ((HouseClass const *)b->House != NULL && Is_Ally(b->House)) continue;
+						bool match = false;
+						for (int t = 0; t < n; t++) {
+							if (*b->Class == types[t]) { match = true; break; }
+						}
+						if (!match) continue;
+						int dx = Cell_X(Coord_Cell(b->Coord)) - Cell_X(Coord_Cell(Center));
+						int dy = Cell_Y(Coord_Cell(b->Coord)) - Cell_Y(Coord_Cell(Center));
+						int d = dx*dx + dy*dy;
+						if (d < best_dist) { best_dist = d; best = b; }
+					}
+					return best ? best->As_Target() : TARGET_NONE;
+				};
+
+				static StructType const _econ1[] = { STRUCT_REFINERY };
+				TARGET t = pick_econ(_econ1, 1);
+				if (Target_Legal(t)) return t;
+
+				static StructType const _econ2[] = { STRUCT_POWER, STRUCT_ADVANCED_POWER };
+				t = pick_econ(_econ2, 2);
+				if (Target_Legal(t)) return t;
+
+				// Target enemy harvesters directly (unit target via building ladder fallback).
+				for (int ui = 0; ui < Units.Count(); ui++) {
+					UnitClass * u = Units.Ptr(ui);
+					if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+					if ((HouseClass const *)u->House == this) continue;
+					if ((HouseClass const *)u->House != NULL && Is_Ally(u->House)) continue;
+					if (*u == UNIT_HARVESTER) return u->As_Target();
+				}
+			}
+		}
+	}
+
+	// FINISH HIM — before any normal target selection, scan ALL enemy
+	// houses for a crippled one (military_power < 5000). If found,
+	// ignore the nominal Enemy assignment and pick any remaining
+	// building of theirs. Eliminating a player is always the highest-
+	// priority move — no point dismantling defenses on a healthy base
+	// when a crippled opponent is one push from being wiped.
+	auto House_Military_Power = [](HouseClass const * h) -> int {
+		int hp = 0, fp = 0;
+		for (int ui = 0; ui < Units.Count(); ui++) {
+			UnitClass * u = Units.Ptr(ui);
+			if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+			if ((HouseClass const *)u->House != h) continue;
+			UnitType ut = *u;
+			if (ut == UNIT_HARVESTER || ut == UNIT_MCV) continue;
+			hp += (int)u->Class->MaxStrength;
+			if (u->Class->PrimaryWeapon != NULL) fp += u->Class->PrimaryWeapon->Attack;
+		}
+		for (int ii = 0; ii < Infantry.Count(); ii++) {
+			InfantryClass * inf = Infantry.Ptr(ii);
+			if (inf == NULL || inf->IsInLimbo || inf->Strength <= 0) continue;
+			if ((HouseClass const *)inf->House != h) continue;
+			hp += (int)inf->Class->MaxStrength;
+			if (inf->Class->PrimaryWeapon != NULL) fp += inf->Class->PrimaryWeapon->Attack;
+		}
+		for (int bi = 0; bi < Buildings.Count(); bi++) {
+			BuildingClass * b = Buildings.Ptr(bi);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			if ((HouseClass const *)b->House != h) continue;
+			hp += (int)b->Class->MaxStrength;
+			if (b->Class->PrimaryWeapon != NULL) fp += b->Class->PrimaryWeapon->Attack;
+		}
+		return hp + fp * 3;
+	};
+
+	HouseClass const * cripple = NULL;
+	int cripple_power = 5000;
+	for (int hi = 0; hi < Houses.Count(); hi++) {
+		HouseClass const * eh = Houses.Ptr(hi);
+		if (eh == NULL || !eh->IsActive) continue;
+		if (eh == this) continue;
+		if (Is_Ally(eh)) continue;
+		if (eh->CurBuildings == 0) continue;  // no buildings = already gone
+		HousesType slot = eh->Class->House;
+		if (slot == HOUSE_NEUTRAL || slot == HOUSE_JP ||
+		    slot == HOUSE_GOOD    || slot == HOUSE_BAD) continue;
+
+		int mp = House_Military_Power(eh);
+		if (mp < cripple_power) {
+			cripple_power = mp;
+			cripple = eh;
+		}
+	}
+	if (cripple != NULL) {
+		// Pick their strongest remaining building — just finish anything.
+		BuildingClass * finisher = NULL;
+		int best_hp = -1;
+		for (int bi = 0; bi < Buildings.Count(); bi++) {
+			BuildingClass * b = Buildings.Ptr(bi);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			if ((HouseClass const *)b->House != cripple) continue;
+			if ((int)b->Strength > best_hp) {
+				best_hp = (int)b->Strength;
+				finisher = b;
+			}
+		}
+		if (finisher != NULL) return finisher->As_Target();
+	}
+
+	if (Enemy == HOUSE_NONE) return TARGET_NONE;
+	HouseClass const * enemy = HouseClass::As_Pointer(Enemy);
+	if (enemy == NULL) return TARGET_NONE;
+
+	// Is the enemy tesla grid actually powered? If not, teslas don't count.
+	bool enemy_powered = (enemy->Power >= enemy->Drain);
+
+	// ---- 1. Score each of enemy's zones by defensive firepower ----
+	int zone_strength[ZONE_COUNT];
+	for (int z = 0; z < ZONE_COUNT; z++) zone_strength[z] = 0;
+
+	for (int bi = 0; bi < Buildings.Count(); bi++) {
+		BuildingClass const * b = Buildings.Ptr(bi);
+		if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+		if ((HouseClass const *)b->House != enemy) continue;
+
+		int weight = 0;
+		StructType st = *b;
+		switch (st) {
+			case STRUCT_TESLA:        weight = enemy_powered ? 80 : 0; break;
+			case STRUCT_SAM:          weight = 30; break;
+			case STRUCT_AAGUN:        weight = 30; break;
+			case STRUCT_TURRET:       weight = 40; break;
+			case STRUCT_PILLBOX:      weight = 20; break;
+			case STRUCT_CAMOPILLBOX:  weight = 20; break;
+			case STRUCT_FLAME_TURRET: weight = 30; break;
+			default: continue;
+		}
+		ZoneType z = enemy->Which_Zone(b->Center_Coord());
+		if (z != ZONE_NONE) zone_strength[z] += weight;
+	}
+
+	// Find the weakest perimeter zone (skip CORE -- attacks approach from outside).
+	ZoneType weakest = ZONE_NORTH;
+	int weakest_val = zone_strength[ZONE_NORTH];
+	for (int z = ZONE_NORTH; z < ZONE_COUNT; z++) {
+		if (zone_strength[z] < weakest_val) {
+			weakest = (ZoneType)z;
+			weakest_val = zone_strength[z];
+		}
+	}
+
+	int powered_defense = (int)enemy->BQuantity[STRUCT_TESLA]
+	                    + (int)enemy->BQuantity[STRUCT_SAM]
+	                    + (int)enemy->BQuantity[STRUCT_AAGUN];
+
+	// ---- 2. Rank targets, bonus for sitting in the weakest zone ----
+	// Helper lambda-like: a scoring pass for a given set of valid types.
+	// We prefer: in weakest zone > closer to us > healthier.
+
+	auto pick_best = [&](StructType const * types, int ntypes) -> TARGET {
+		BuildingClass * best = NULL;
+		int best_score = -1;
+		for (int i = 0; i < Buildings.Count(); i++) {
+			BuildingClass * b = Buildings.Ptr(i);
+			if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+			if ((HouseClass const *)b->House != enemy) continue;
+			StructType st = *b;
+			bool ok = false;
+			for (int t = 0; t < ntypes; t++) {
+				if (types[t] == st) { ok = true; break; }
+			}
+			if (!ok) continue;
+
+			int score = b->Strength - Distance(Center, b->Center_Coord()) / 256;
+			if (enemy->Which_Zone(b->Center_Coord()) == weakest) score += 500;
+
+			if (best == NULL || score > best_score) {
+				best = b;
+				best_score = score;
+			}
+		}
+		return (best != NULL) ? best->As_Target() : TARGET_NONE;
+	};
+
+	// ---- FACTION-AWARE TARGET PRIORITY ----
+	// Problem: AI waves kept charging into the CY straight through the
+	// defensive ring and getting shredded like sitting ducks. Fix: knock
+	// out the threat layer FIRST, then the production, then the CY.
+	//
+	// Soviet with Tesla: take out power plants — teslas go dark without
+	//   power, and without teslas the base is nearly defenseless.
+	// Allied with turrets/pillboxes: take out the turrets directly
+	//   (they aren't powered).
+	// Mixed/other: fall back to the standard CY -> superweapon -> tech
+	//   ladder.
+	bool is_soviet = (enemy->ActLike == HOUSE_USSR || enemy->ActLike == HOUSE_UKRAINE);
+	int tesla_count  = (int)enemy->BQuantity[STRUCT_TESLA];
+	int turret_count = (int)enemy->BQuantity[STRUCT_TURRET]
+	                 + (int)enemy->BQuantity[STRUCT_PILLBOX]
+	                 + (int)enemy->BQuantity[STRUCT_CAMOPILLBOX]
+	                 + (int)enemy->BQuantity[STRUCT_FLAME_TURRET];
+
+	// Soviet with live Tesla grid: target POWER first (blacks out teslas).
+	if (is_soviet && tesla_count >= 2 && enemy_powered) {
+		static StructType const _power[] = { STRUCT_ADVANCED_POWER, STRUCT_POWER };
+		TARGET t = pick_best(_power, ARRAY_SIZE(_power));
+		if (Target_Legal(t)) return t;
+	}
+
+	// Allied (or unpowered-Soviet) with heavy static defenses: target
+	// the turrets directly before going for buildings behind them.
+	if (!is_soviet && turret_count >= 3) {
+		static StructType const _turrets[] = {
+			STRUCT_TURRET, STRUCT_PILLBOX, STRUCT_CAMOPILLBOX, STRUCT_FLAME_TURRET
+		};
+		TARGET t = pick_best(_turrets, ARRAY_SIZE(_turrets));
+		if (Target_Legal(t)) return t;
+	}
+
+	// Generic "3+ powered defenses" = still go for power (legacy behavior).
+	if (powered_defense >= 3) {
+		static StructType const _power[] = { STRUCT_POWER, STRUCT_ADVANCED_POWER };
+		TARGET t = pick_best(_power, ARRAY_SIZE(_power));
+		if (Target_Legal(t)) return t;
+	}
+
+	// Production layer: kill the factories so they can't rebuild.
+	static StructType const _production[] = {
+		STRUCT_WEAP, STRUCT_AIRSTRIP, STRUCT_HELIPAD
+	};
+	TARGET t = pick_best(_production, ARRAY_SIZE(_production));
+	if (Target_Legal(t)) return t;
+
+	// Top-tier HVTs: CY and superweapons.
+	static StructType const _hvt_tier1[] = {
+		STRUCT_CONST, STRUCT_MSLO, STRUCT_CHRONOSPHERE, STRUCT_IRON_CURTAIN
+	};
+	t = pick_best(_hvt_tier1, ARRAY_SIZE(_hvt_tier1));
+	if (Target_Legal(t)) return t;
+
+	// Fallback: economy and tech.
+	static StructType const _hvt_tier2[] = {
+		STRUCT_ADVANCED_TECH, STRUCT_SOVIET_TECH, STRUCT_REFINERY
+	};
+	t = pick_best(_hvt_tier2, ARRAY_SIZE(_hvt_tier2));
+	if (Target_Legal(t)) return t;
+
+	return TARGET_NONE;
+}
+
+
 bool HouseClass::AI_Attack(UrgencyType )
 {
 	assert(Houses.ID(this) == ID);
 
-	bool shuffle = !((Frame > TICKS_PER_MINUTE && !CurBuildings) || Percent_Chance(33));
-	bool forced = (CurBuildings == 0);
+	// Minimum-armor gate + GARRISON FLOOR: never empty the base. The
+	// garrison floor (units that always stay home) is enforced inside
+	// the dispatch loop. The entry threshold here decides whether a
+	// wave is even attempted.
+	//   - No LLM input: need armor >= min_armor_to_attack (12).
+	//   - LLM PUSH_*  : need armor >= garrison_floor + 2 (8) so even a
+	//                   small force will actually leave when authorized.
+	// Bumped again — 1v1 feedback: 8-unit waves were too weak to crack a
+	// player with real defenses. Requiring 25+ armor (30+ for
+	// non-LLM-authorized) means each wave commits 12-15 vehicles — a
+	// genuine threat instead of a trickle.
+	int garrison_floor = 10;
+	int min_armor_to_attack = 30;
+	if (!IsHuman) {
+		LLMAdvice advice = LLMAdvisor_Snapshot_Advice(this->ID);
+		bool fresh = advice.ReceivedTickMs != 0 &&
+			(GetTickCount() - advice.ReceivedTickMs) < 45000;
+
+		// LLM VETO: if the model picked a non-attacking strategy AND we
+		// don't already have an overwhelming force, suppress the wave.
+		// ARMOR OVERRIDE: once armor >= 25 OR credits > 20000, ignore
+		// the passive advice and attack anyway. Hoarding 30+ Mammoths
+		// and 70K credits with ARMY_BUILD forever was the bug the user
+		// kept seeing — the veto needs a cap so giant armies actually
+		// get used.
+		int armor_now_veto = (int)CurUnits
+		                   - (int)UQuantity[UNIT_HARVESTER]
+		                   - (int)UQuantity[UNIT_MCV];
+		bool armor_override = (armor_now_veto >= 25) || ((long)Credits > 20000);
+
+		if (fresh && !armor_override && (advice.Strategy == AISTRAT_DEFEND ||
+		              advice.Strategy == AISTRAT_GROW ||
+		              advice.Strategy == AISTRAT_ARMY_BUILD ||
+		              advice.Strategy == AISTRAT_STAGE_ATTACK ||
+		              advice.Strategy == AISTRAT_BUILD_DEFENSES ||
+		              advice.Strategy == AISTRAT_SURRENDER ||
+		              advice.Strategy == AISTRAT_SIEGE_PREP)) {
+			Attack = TICKS_PER_MINUTE;
+			return(true);
+		}
+		// DEFEND is special — honor it even with the override, but only
+		// when genuine power emergency, not at 25+ armor idle.
+		if (fresh && advice.Strategy == AISTRAT_DEFEND && LATime + TICKS_PER_MINUTE > Frame) {
+			Attack = TICKS_PER_MINUTE;
+			return(true);
+		}
+
+		// LLM RAID DISPATCH — surgical strikes bypass the main wave entirely.
+		// The raid functions handle their own unit selection and targeting;
+		// on success, suppress this wave cycle. On failure (insufficient
+		// inventory), fall through to the normal wave logic.
+		if (fresh && advice.Strategy == AISTRAT_RAID_CHRONO) {
+			TARGET raid_target = TARGET_NONE;
+			if (advice.TargetPriority != STRUCT_NONE) {
+				// Find closest enemy building of the requested type.
+				BuildingClass * best = NULL;
+				int best_dist = 0x7FFFFFFF;
+				for (int bi = 0; bi < Buildings.Count(); bi++) {
+					BuildingClass * b = Buildings.Ptr(bi);
+					if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+					if ((HouseClass *)b->House == this) continue;
+					if ((HouseClass *)b->House != NULL && Is_Ally(b->House)) continue;
+					if (*b->Class != advice.TargetPriority) continue;
+					int dx = Cell_X(Coord_Cell(b->Coord)) - Cell_X(Coord_Cell(Center));
+					int dy = Cell_Y(Coord_Cell(b->Coord)) - Cell_Y(Coord_Cell(Center));
+					int d = dx*dx + dy*dy;
+					if (d < best_dist) { best_dist = d; best = b; }
+				}
+				if (best != NULL) raid_target = best->As_Target();
+			}
+			if (!Target_Legal(raid_target)) raid_target = Choose_Strategic_Target();
+			if (Execute_Chrono_Raid(raid_target)) {
+				Attack = TICKS_PER_MINUTE * 2;  // cooldown after raid
+				return(true);
+			}
+			// Fall through to normal wave if no chronos available.
+		}
+		if (fresh && advice.Strategy == AISTRAT_RAID_ENGINEER) {
+			TARGET raid_target = TARGET_NONE;
+			if (advice.TargetPriority != STRUCT_NONE) {
+				BuildingClass * best = NULL;
+				int best_dist = 0x7FFFFFFF;
+				for (int bi = 0; bi < Buildings.Count(); bi++) {
+					BuildingClass * b = Buildings.Ptr(bi);
+					if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+					if ((HouseClass *)b->House == this) continue;
+					if ((HouseClass *)b->House != NULL && Is_Ally(b->House)) continue;
+					if (*b->Class != advice.TargetPriority) continue;
+					int dx = Cell_X(Coord_Cell(b->Coord)) - Cell_X(Coord_Cell(Center));
+					int dy = Cell_Y(Coord_Cell(b->Coord)) - Cell_Y(Coord_Cell(Center));
+					int d = dx*dx + dy*dy;
+					if (d < best_dist) { best_dist = d; best = b; }
+				}
+				if (best != NULL) raid_target = best->As_Target();
+			}
+			if (!Target_Legal(raid_target)) raid_target = Choose_Strategic_Target();
+			if (Execute_Engineer_Raid(raid_target)) {
+				Attack = TICKS_PER_MINUTE * 3;  // longer cooldown for capture raid
+				return(true);
+			}
+		}
+
+		bool llm_attack = advice.AttackNow && fresh;
+		int armor = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER] - (int)UQuantity[UNIT_MCV];
+		// LLM authorization lets the wave fire at garrison + 15 (25 total)
+		// — committing ~15 vehicles per wave rather than 8. Big enough to
+		// actually punch through a player with Tesla coils + armor.
+		// LLM-authorized attacks get a low gate — if the model says push,
+		// trust it. Only hold back the garrison floor + 2 skeleton
+		// defenders. Was garrison_floor + 15 (=23) which blocked every
+		// push in low-economy games where armor hovers at 15-20.
+		int gate = llm_attack ? (garrison_floor + 2) : min_armor_to_attack;
+		if (armor < gate) {
+			Attack = TICKS_PER_MINUTE * 3 / 4;
+			return(true);
+		}
+	}
+
+	// Aggression boost: original code rolled 33% to "hold" the wave (shuffle=true)
+	// AND each unit then rolled 75% to dispatch — so only ~50% of the army
+	// attacked per wave. Now: every wave commits, every armed unit goes.
+	bool shuffle = false;
+	bool forced = true;
+
+	// Harvester-hunt roll: small % of attack waves go after the enemy
+	// economy specifically (AI-Boost2 AIHarvesterHuntMadness, default 5).
+	DoAntiHarvesterRun = Percent_Chance(AIBoost.AIHarvesterHuntMadness);
+
+	// Pick one strategic target to anchor this wave on.
+	//
+	// LLM picks the focus. Two precedence levels:
+	//   1. target_unit  — if set, find the closest enemy UNIT of that
+	//                     type and gang on it (e.g. "MAMMOTH_TANK" so all
+	//                     attackers focus-fire the lone mammoth).
+	//   2. target       — building-type fallback (CONST_YARD, WAR_FACTORY).
+	//   3. hardcoded ladder if both miss (or LLM advice is stale).
+	//
+	// Rally-point mustering: dispatched units are sent to a midpoint
+	// between our base center and the target FIRST. They group up there
+	// before the next wave switches them to engage. This is what makes
+	// the wave look + behave like a coordinated push instead of a trickle.
+	TARGET strategic = TARGET_NONE;
+	if (!IsHuman) {
+		LLMAdvice advice = LLMAdvisor_Snapshot_Advice(this->ID);
+		bool advice_fresh = (advice.ReceivedTickMs != 0 &&
+			(GetTickCount() - advice.ReceivedTickMs) < 45000);
+
+		// 1. Target enemy UNIT type if specified.
+		if (advice_fresh && advice.TargetUnitType != UNIT_NONE) {
+			UnitClass * best = NULL;
+			int best_dist = 0x7FFFFFFF;
+			for (int ui = 0; ui < Units.Count(); ui++) {
+				UnitClass * u = Units.Ptr(ui);
+				if (u == NULL || u->IsInLimbo || u->Strength <= 0) continue;
+				if ((HouseClass *)u->House == this) continue;
+				if ((HouseClass *)u->House != NULL && Is_Ally(u->House)) continue;
+				if (*u != advice.TargetUnitType) continue;
+				int dx = Cell_X(Coord_Cell(u->Coord)) - Cell_X(Coord_Cell(Center));
+				int dy = Cell_Y(Coord_Cell(u->Coord)) - Cell_Y(Coord_Cell(Center));
+				int d = dx*dx + dy*dy;
+				if (d < best_dist) { best_dist = d; best = u; }
+			}
+			if (best != NULL) strategic = best->As_Target();
+		}
+		// 2. Target enemy BUILDING type if no unit picked (or no enemy unit of that type).
+		if (!Target_Legal(strategic) && advice_fresh && advice.TargetPriority != STRUCT_NONE) {
+			BuildingClass * best = NULL;
+			int best_dist = 0x7FFFFFFF;
+			for (int bi = 0; bi < Buildings.Count(); bi++) {
+				BuildingClass * b = Buildings.Ptr(bi);
+				if (b == NULL || b->IsInLimbo || b->Strength <= 0) continue;
+				if ((HouseClass *)b->House == this) continue;
+				if ((HouseClass *)b->House != NULL && Is_Ally(b->House)) continue;
+				if (*b->Class != advice.TargetPriority) continue;
+				int dx = Cell_X(Coord_Cell(b->Coord)) - Cell_X(Coord_Cell(Center));
+				int dy = Cell_Y(Coord_Cell(b->Coord)) - Cell_Y(Coord_Cell(Center));
+				int d = dx*dx + dy*dy;
+				if (d < best_dist) { best_dist = d; best = b; }
+			}
+			if (best != NULL) strategic = best->As_Target();
+		}
+	}
+	if (!Target_Legal(strategic)) strategic = Choose_Strategic_Target();
+
+	// FLANK-AWARE RALLY POINT — uses the power grid (influence map) to
+	// pick the weakest approach direction. Replaces the old per-building
+	// arbitrary-weight scan with real military_power (HP + firepower×3)
+	// for every unit + building in each quadrant around the target.
+	CELL rally_cell = -1;
+	if (Target_Legal(strategic)) {
+		COORDINATE tcoord = ::As_Coord(strategic);
+		int tx = Cell_X(Coord_Cell(tcoord));
+		int ty = Cell_Y(Coord_Cell(tcoord));
+
+		// Query power grid for enemy power in each quadrant around the
+		// target. We need to know which house owns the target so we can
+		// query the right layer.
+		int target_house_id = -1;
+		{
+			ObjectClass * tobj = As_Object(strategic);
+			if (tobj != NULL) {
+				HousesType owner = tobj->Owner();
+				if (owner != HOUSE_NONE) {
+					HouseClass * th = HouseClass::As_Pointer(owner);
+					if (th != NULL) target_house_id = th->ID;
+				}
+			}
+		}
+
+		int def_per_dir[4] = {0,0,0,0};
+		int best_dir = 0;
+		if (target_house_id >= 0) {
+			best_dir = LLMAdvisor_Power_By_Quadrant(
+				(int)Coord_Cell(tcoord), target_house_id, def_per_dir);
+		}
+
+		// Tie-break among equally-weak dirs: prefer the one closest to
+		// our own base (shorter detour).
+		int cx = Cell_X(Coord_Cell(Center));
+		int cy = Cell_Y(Coord_Cell(Center));
+		int min_def = def_per_dir[best_dir];
+		int best_score = 0x7fffffff;
+		static int const OFFX[4] = {  0,  18,   0, -18 }; // N E S W
+		static int const OFFY[4] = {-18,   0,  18,   0 };
+		for (int d = 0; d < 4; d++) {
+			if (def_per_dir[d] != min_def) continue;
+			int rx = tx + OFFX[d];
+			int ry = ty + OFFY[d];
+			int bdx = rx - cx; if (bdx < 0) bdx = -bdx;
+			int bdy = ry - cy; if (bdy < 0) bdy = -bdy;
+			int score = bdx + bdy;
+			if (score < best_score) { best_score = score; best_dir = d; }
+		}
+
+		// Rally is 18 cells from the target on the soft side — far
+		// enough that the engine's shortest-path calculator MUST bend
+		// around defenses on the other sides instead of cutting through.
+		int rx = tx + OFFX[best_dir];
+		int ry = ty + OFFY[best_dir];
+
+		// INTERMEDIATE-BASE DEFLECTION — if a third-party enemy base sits
+		// near the line from our base to the rally, shift the rally
+		// orthogonally away from that base. Forces the engine's
+		// pathfinder to route AROUND the intermediate base instead of
+		// through its defenses. Only handles one intermediate cleanly;
+		// gauntlet scenarios may need a NavQueue waypoint upgrade later.
+		//
+		// Corridor check: project each third-party base center onto the
+		// our-center -> rally segment. If projection falls inside the
+		// segment AND perpendicular distance < ~8 cells, it's "in the
+		// way" and gets pushed out of.
+		{
+			int sx = rx - cx;
+			int sy = ry - cy;
+			int seg_len_sq = sx*sx + sy*sy;
+			if (seg_len_sq > 0) {
+				int deflect_dx = 0, deflect_dy = 0;
+				int strongest_weight = 0;
+				for (int hi = 0; hi < Houses.Count(); hi++) {
+					HouseClass * other = Houses.Ptr(hi);
+					if (other == NULL || !other->IsActive) continue;
+					if (other == this) continue;
+					if (Is_Ally(other)) continue;
+					// Skip the target's owner — we WANT to approach them.
+					if (Target_Legal(strategic)) {
+						ObjectClass * tobj = As_Object(strategic);
+						if (tobj != NULL && tobj->Owner() == other->Class->House) continue;
+					}
+					// Compute other's base center by averaging its building
+					// coordinates. Skip if no buildings (ghost slot).
+					long ax = 0, ay = 0; int nb = 0;
+					for (int bi = 0; bi < Buildings.Count(); bi++) {
+						BuildingClass * eb = Buildings.Ptr(bi);
+						if (eb == NULL || eb->IsInLimbo || eb->Strength <= 0) continue;
+						if ((HouseClass *)eb->House != other) continue;
+						ax += Cell_X(Coord_Cell(eb->Coord));
+						ay += Cell_Y(Coord_Cell(eb->Coord));
+						nb++;
+					}
+					if (nb == 0) continue;
+					int ox = (int)(ax / nb);
+					int oy = (int)(ay / nb);
+
+					// Project (ox,oy) onto segment from (cx,cy) -> (rx,ry).
+					int ox_rel = ox - cx;
+					int oy_rel = oy - cy;
+					int dot = ox_rel * sx + oy_rel * sy;
+					if (dot <= 0 || dot >= seg_len_sq) continue;  // outside segment
+					// Perpendicular distance squared via cross.
+					long cross = (long)ox_rel * sy - (long)oy_rel * sx;
+					long perp_sq = (cross * cross) / seg_len_sq;
+					int const CORRIDOR_CELLS = 8;
+					if (perp_sq > (long)CORRIDOR_CELLS * CORRIDOR_CELLS) continue;
+
+					// In the way. Weight by building count so the fattest
+					// intermediate base wins if multiple lie on the path.
+					if (nb > strongest_weight) {
+						strongest_weight = nb;
+						// Perpendicular unit-ish vector (flip sign to push
+						// AWAY from the intermediate base). Use integer
+						// approximation — magnitude normalized to ~12 cells.
+						// Perp direction from segment: (-sy, sx). Pick
+						// whichever side of the line the base is on, then
+						// flip so rally moves to the opposite side.
+						int side = (cross > 0) ? 1 : -1;
+						// To push rally away, deflect toward +side * (sy, -sx).
+						// Normalize using a cheap |sx|+|sy| magnitude.
+						int mag = (sx < 0 ? -sx : sx) + (sy < 0 ? -sy : sy);
+						if (mag < 1) mag = 1;
+						int const DEFLECT_CELLS = 12;
+						deflect_dx = (  sy * side * DEFLECT_CELLS) / mag;
+						deflect_dy = (-(sx) * side * DEFLECT_CELLS) / mag;
+					}
+				}
+				if (strongest_weight > 0) {
+					rx += deflect_dx;
+					ry += deflect_dy;
+				}
+			}
+		}
+
+		// Clamp to map bounds before touching the cell lookup.
+		int rx_c = rx, ry_c = ry;
+		int map_w = Map.MapCellWidth, map_h = Map.MapCellHeight;
+		int map_x = Map.MapCellX,     map_y = Map.MapCellY;
+		if (rx_c < map_x)             rx_c = map_x + 1;
+		if (rx_c >= map_x + map_w)    rx_c = map_x + map_w - 2;
+		if (ry_c < map_y)             ry_c = map_y + 1;
+		if (ry_c >= map_y + map_h)    ry_c = map_y + map_h - 2;
+		rally_cell = XY_Cell(rx_c, ry_c);
+		if (rally_cell <= 0 || rally_cell >= MAP_CELL_TOTAL) rally_cell = -1;
+
+		// TERRAIN PASSABILITY — the rally must be reachable by wheeled
+		// units. If the computed cell is water/tree/cliff, snap to the
+		// nearest passable cell within a growing radius. Without this,
+		// the flank deflection could put the rally on unreachable
+		// terrain and the whole wave stalls walking toward a dead end.
+		if (rally_cell > 0) {
+			CELL safe = Map.Nearby_Location(
+				rally_cell, SPEED_WHEEL, -1, MZONE_NORMAL, false);
+			if (safe != 0) {
+				rally_cell = safe;
+			}
+		}
+	}
+
 	int index;
 	for (index = 0; index < Aircraft.Count(); index++) {
 		AircraftClass * a = Aircraft.Ptr(index);
 
 		if (a != NULL && !a->IsInLimbo && a->House == this && a->Strength > 0) {
 			if (!shuffle && a->Is_Weapon_Equipped() && (forced || Percent_Chance(75))) {
+				if (Target_Legal(strategic)) a->ArchiveTarget = strategic;
 				a->Assign_Mission(MISSION_HUNT);
 			}
 		}
 	}
+	// Chrono Tank group-jump (AI-Boost2): when the AI has enough Chrono
+	// Tanks and a strategic target, teleport them all onto one land cell
+	// near the target this wave. Below the threshold, each one chases
+	// normally.
+	CELL chrono_jump_cell = -1;
+	if (!IsHuman && Target_Legal(strategic) &&
+	    (int)UQuantity[UNIT_CHRONOTANK] >= AIBoost.AIMaxChronotanks) {
+		CELL tcell = Coord_Cell(::As_Coord(strategic));
+		CELL free_cell = Map.Nearby_Location(tcell, SPEED_WHEEL, -1, MZONE_NORMAL, false);
+		if (free_cell != 0) chrono_jump_cell = free_cell;
+	}
+
+	// Garrison enforcement: dispatch up to (armor - garrison_floor) units,
+	// then leave the remaining as base defenders. AI houses only.
+	// GARRISON CAP — ALWAYS leave at least 50% of armor at home, plus
+	// the hard floor of 8. So with 20 vehicles, dispatch <= 10 (50%
+	// rule wins). With 40 vehicles, dispatch <= 20. Was previously
+	// just (armor - garrison_floor) which dispatched 32 of 40 (80%) —
+	// AI was emptying its base for big pushes and getting back-doored.
+	int armor_now = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER] - (int)UQuantity[UNIT_MCV];
+	int dispatch_cap_floor = armor_now - garrison_floor;
+	int dispatch_cap_half  = armor_now / 2;
+	int max_dispatch = IsHuman ? armor_now :
+		(dispatch_cap_floor < dispatch_cap_half ? dispatch_cap_floor : dispatch_cap_half);
+	if (max_dispatch < 0) max_dispatch = 0;
+
+	// POWER HOARD BONUS: if an AI has massive armor (20+), the 50% rule
+	// leaves 10+ units idle at home while the wave walks. Lift the cap
+	// to 75% dispatch so big armies actually commit. Was causing USSR
+	// with 30 Mammoths to send 15 while 15 sat at base doing nothing.
+	if (!IsHuman && armor_now >= 20) {
+		int dispatch_cap_big = (armor_now * 3) / 4;
+		if (dispatch_cap_big > max_dispatch) max_dispatch = dispatch_cap_big;
+		if (max_dispatch > dispatch_cap_floor) max_dispatch = dispatch_cap_floor;
+	}
+	int dispatched = 0;
+
 	for (index = 0; index < Units.Count(); index++) {
 		UnitClass * u = Units.Ptr(index);
 
 		if (u != NULL && !u->IsInLimbo && u->House == this && u->Strength > 0) {
-			if (!shuffle && u->Is_Weapon_Equipped() && (forced || Percent_Chance(75))) {
+			// Chrono jump — respects max_dispatch (garrison rule) and
+			// FANS OUT each chrono to a different nearby cell instead
+			// of stacking them on one landing spot. Ring offsets cycle
+			// per chrono so chronos land in a loose arc around target.
+			if (*u == UNIT_CHRONOTANK && chrono_jump_cell != -1 &&
+			    dispatched < max_dispatch) {
+				static int const RING_DX[8] = { 0, 2, 2, 2, 0,-2,-2,-2};
+				static int const RING_DY[8] = {-2,-2, 0, 2, 2, 2, 0,-2};
+				int slot = dispatched % 8;
+				int ox = Cell_X(chrono_jump_cell) + RING_DX[slot];
+				int oy = Cell_Y(chrono_jump_cell) + RING_DY[slot];
+				CELL landing = XY_Cell(ox, oy);
+				CELL safe = Map.Nearby_Location(landing, SPEED_WHEEL, -1, MZONE_NORMAL, false);
+				if (safe == 0) safe = chrono_jump_cell;
+				u->Teleport_To(safe);
+				Sound_Effect(VOC_CHRONO, u->Coord);
+				if (Target_Legal(strategic)) u->ArchiveTarget = strategic;
 				u->Assign_Mission(MISSION_HUNT);
+				dispatched++;
+				continue;
+			}
+			if (!shuffle && u->Is_Weapon_Equipped() && (forced || Percent_Chance(75))
+			    && dispatched < max_dispatch) {
+				if (Target_Legal(strategic)) {
+					u->ArchiveTarget = strategic;
+					// Two-phase wave: TRANSIT (MOVE) until at flank rally,
+					// then ENGAGE (HUNT). MISSION_MOVE makes units walk
+					// without engaging anything en route — they don't get
+					// distracted by harvesters or pulled into half-cooked
+					// fights along the flank route. Once they reach the
+					// rally, switch to HUNT so they actually fight.
+					//
+					// SKIP RALLY if unit is already deep in the fight.
+					// Previously, a unit that had just destroyed an HVT
+					// and was sitting inside the enemy base would get
+					// yanked BACK to the midpoint rally on the next wave,
+					// creating the "attack, return to base, try again"
+					// dance the player was seeing. If the unit is already
+					// within 8 cells of the new strategic or 10 cells of
+					// the enemy's center, skip PHASE 1 entirely.
+					CELL ucell = Coord_Cell(u->Coord);
+					int near_rally = 999999;
+					if (rally_cell != -1) {
+						int dx = Cell_X(ucell) - Cell_X(rally_cell);
+						int dy = Cell_Y(ucell) - Cell_Y(rally_cell);
+						near_rally = dx*dx + dy*dy;
+					}
+					bool already_engaged = false;
+					{
+						COORDINATE scoord = ::As_Coord(strategic);
+						if (scoord != 0) {
+							int sdx = Cell_X(Coord_Cell(scoord)) - Cell_X(ucell);
+							int sdy = Cell_Y(Coord_Cell(scoord)) - Cell_Y(ucell);
+							if (sdx*sdx + sdy*sdy <= 64) already_engaged = true;  // 8 cells
+						}
+						HouseClass * ehouse = (Enemy != HOUSE_NONE) ? HouseClass::As_Pointer(Enemy) : NULL;
+						if (!already_engaged && ehouse != NULL && ehouse->Center != 0) {
+							int edx = Cell_X(Coord_Cell(ehouse->Center)) - Cell_X(ucell);
+							int edy = Cell_Y(Coord_Cell(ehouse->Center)) - Cell_Y(ucell);
+							if (edx*edx + edy*edy <= 100) already_engaged = true;  // 10 cells
+						}
+					}
+					if (rally_cell != -1 && near_rally > 36 && !already_engaged) {
+						// PHASE 1 transit — pure move, no engagement.
+						u->Assign_Destination(::As_Target(rally_cell));
+						u->Assign_Target(TARGET_NONE);
+						u->Assign_Mission(MISSION_MOVE);
+					} else {
+						// PHASE 2 engage — autotarget retaliation but
+						// gravitate to the strategic anchor.
+						u->Assign_Destination(strategic);
+						u->Assign_Target(TARGET_NONE);
+						u->Assign_Mission(MISSION_HUNT);
+					}
+				} else {
+					u->Assign_Mission(MISSION_HUNT);
+				}
+				dispatched++;
 			} else {
-
-				/*
-				**	If this unit is guarding the base, then cause it to shuffle
-				**	location instead.
-				*/
 				if (Percent_Chance(20) && u->Mission == MISSION_GUARD_AREA && Which_Zone(u) != ZONE_NONE) {
 					u->ArchiveTarget = ::As_Target(Where_To_Go(u));
 				}
@@ -5326,21 +9124,65 @@ bool HouseClass::AI_Attack(UrgencyType )
 		InfantryClass * i = Infantry.Ptr(index);
 
 		if (i != NULL && !i->IsInLimbo && i->House == this && i->Strength > 0) {
-			if (!shuffle && (i->Is_Weapon_Equipped() || *i == INFANTRY_RENOVATOR) && (forced || Percent_Chance(75))) {
+			// Scatter-first (anti-stuck): always kick the infantryman before
+			// picking a mission so stalled units re-enter pathfinding.
+			i->Scatter(false, true, true);
+
+			// Support units stay in base and auto-heal/repair via GUARD_AREA.
+			if (*i == INFANTRY_MEDIC || *i == INFANTRY_MECHANIC) {
+				i->Assign_Mission(MISSION_GUARD_AREA);
+			}
+			// Engineers always hunt toward the strategic anchor (so they
+			// beeline for a capture target instead of getting lost in shuffle).
+			else if (*i == INFANTRY_RENOVATOR) {
+				if (Target_Legal(strategic)) i->ArchiveTarget = strategic;
+				i->Assign_Mission(MISSION_HUNT);
+			}
+			// Spy/Thief: always dispatch (bypass shuffle/percent gates).
+			else if (*i == INFANTRY_SPY || *i == INFANTRY_THIEF) {
+				if (Target_Legal(strategic)) i->ArchiveTarget = strategic;
+				i->Assign_Mission(MISSION_HUNT);
+			}
+			else if (!shuffle && i->Is_Weapon_Equipped() && (forced || Percent_Chance(75))) {
+				if (Target_Legal(strategic)) i->ArchiveTarget = strategic;
 				i->Assign_Mission(MISSION_HUNT);
 			} else {
-
-				/*
-				**	If this soldier is guarding the base, then cause it to shuffle
-				**	location instead.
-				*/
 				if (Percent_Chance(20) && i->Mission == MISSION_GUARD_AREA && Which_Zone(i) != ZONE_NONE) {
 					i->ArchiveTarget = ::As_Target(Where_To_Go(i));
 				}
 			}
 		}
 	}
-	Attack = Rule.AttackInterval * Random_Pick(TICKS_PER_MINUTE/2, TICKS_PER_MINUTE*2);
+	// MULTI-WAVE CADENCE. Instead of always setting Attack to the
+	// "full cooldown" value (45-150s range), we now track how many
+	// consecutive waves have fired in the current attack cycle. The
+	// first 3 waves fire back-to-back (~30s apart) — wave 1 softens
+	// defenses, wave 2 pushes through, wave 3 cleans up. After the
+	// 3rd wave completes, enter a long cooldown (~3-4 min) to
+	// rebuild before the next cycle. This gives the AI true
+	// multi-wave pressure instead of one-and-wait.
+	//
+	// The wave counter is ONLY incremented when a wave ACTUALLY
+	// dispatched units. Aborted waves (garrison gate fail, armor too
+	// low, LLM veto) don't count — they use the 45s re-check cadence
+	// set at the abort site, not this cycle logic.
+	if (dispatched > 0 && !IsHuman) {
+		AIWaveCountInCycle++;
+		if (AIWaveCountInCycle < 3) {
+			// Short delay before next wave in same cycle: 25-40 seconds.
+			Attack = Random_Pick(TICKS_PER_MINUTE * 5 / 12,
+			                     TICKS_PER_MINUTE * 2 / 3);
+		} else {
+			// Cycle complete — long cooldown before next 3-wave cycle.
+			Attack = Random_Pick(TICKS_PER_MINUTE * 2,
+			                     TICKS_PER_MINUTE * 4);
+			AIWaveCountInCycle = 0;
+		}
+	} else {
+		// Human-owned (shouldn't hit this path) or nothing dispatched.
+		// Fall back to stock-ish cadence.
+		Attack = Rule.AttackInterval * Random_Pick(TICKS_PER_MINUTE/3, (TICKS_PER_MINUTE*4)/3);
+	}
 	return(true);
 }
 
@@ -5464,13 +9306,12 @@ bool HouseClass::AI_Raise_Power(UrgencyType urgency) const
 		StructType Structure;
 		UrgencyType Urgency;
 	} _types[] = {
-		{STRUCT_CHRONOSPHERE, URGENCY_LOW},
+		// Superweapons and tech structures intentionally removed from this
+		// list -- selling them cripples the AI's late-game. Power must come
+		// from secondary structures.
 		{STRUCT_SHIP_YARD, URGENCY_LOW},
 		{STRUCT_SUB_PEN, URGENCY_LOW},
-		{STRUCT_ADVANCED_TECH, URGENCY_LOW},
 		{STRUCT_FORWARD_COM, URGENCY_LOW},
-		{STRUCT_SOVIET_TECH, URGENCY_LOW},
-		{STRUCT_IRON_CURTAIN, URGENCY_MEDIUM},
 		{STRUCT_RADAR, URGENCY_MEDIUM},
 		{STRUCT_REPAIR, URGENCY_MEDIUM},
 		{STRUCT_TESLA, URGENCY_HIGH}
@@ -5520,13 +9361,14 @@ bool HouseClass::AI_Raise_Money(UrgencyType urgency) const
 		StructType	Structure;
 		UrgencyType	Urgency;
 	} _types[] = {
-		{STRUCT_CHRONOSPHERE, URGENCY_LOW},
+		// Superweapons and tech structures intentionally removed -- selling
+		// them was the cause of "AI builds tech center then immediately
+		// sells it" behavior.
 		{STRUCT_SHIP_YARD, URGENCY_LOW},
 		{STRUCT_SUB_PEN, URGENCY_LOW},
-		{STRUCT_ADVANCED_TECH, URGENCY_LOW},
 		{STRUCT_FORWARD_COM, URGENCY_LOW},
-		{STRUCT_SOVIET_TECH, URGENCY_LOW},
-		{STRUCT_STORAGE,URGENCY_LOW},
+		// STRUCT_STORAGE removed: silos are now actively built (3 forced)
+		// and shouldn't be sold off in routine money-raise operations.
 		{STRUCT_REPAIR,URGENCY_LOW},
 		{STRUCT_TESLA,URGENCY_MEDIUM},
 		{STRUCT_HELIPAD,URGENCY_MEDIUM},
@@ -5665,6 +9507,15 @@ int HouseClass::AI_Building(void)
 {
 	assert(Houses.ID(this) == ID);
 
+	// Rotation must run before early-return (see AI_Unit fix above).
+	if (!IsHuman) {
+		AICurrentNrOfConstYards = (int)BQuantity[STRUCT_CONST];
+		AICurrentSelectedConstYard++;
+		if (AICurrentSelectedConstYard > AICurrentNrOfConstYards || AICurrentSelectedConstYard < 1) {
+			AICurrentSelectedConstYard = 1;
+		}
+	}
+
 	if (BuildStructure != STRUCT_NONE) return(TICKS_PER_SECOND);
 
 	if (Session.Type == GAME_NORMAL && Base.House == Class->House) {
@@ -5698,6 +9549,188 @@ int HouseClass::AI_Building(void)
 		int level = Control.TechLevel;
 		bool hasincome = (BQuantity[STRUCT_REFINERY] > 0 && !IsTiberiumShort && UQuantity[UNIT_HARVESTER] > 0);
 		BuildingTypeClass const * b = NULL;
+
+		/*
+		**	PHASE-DRIVEN BUILD ORDER (overrides everything else via
+		**	URGENCY_CRITICAL). Stages the AI through a deliberate opening:
+		**	  1. Barracks / Tent
+		**	  2. Refinery
+		**	  3. War Factory
+		**	  4. Radar
+		**	  5. First defense (any)
+		**	  6. Service Depot
+		**	  7. Second Barracks AND second War Factory (factory ×2 = build speed)
+		**	  8. Tech Center
+		**	  9. Superweapons (one per pass via existing block)
+		**	10+. Maintenance (existing rules below)
+		*/
+		auto try_phase = [&](StructType st) -> bool {
+			BuildingTypeClass const * pt = &BuildingTypeClass::As_Reference(st);
+			if (!Can_Build(pt, ActLike)) return false;
+			if (pt->Cost_Of() > money && !hasincome) return false;
+			BuildChoiceClass * cp = BuildChoice.Alloc();
+			if (cp != NULL) *cp = BuildChoiceClass(URGENCY_CRITICAL, st);
+			return true;
+		};
+		bool phase_locked = false;
+
+		// PHASE 0 — POWER EMERGENCY. Brownout (Power < Drain) means
+		// every defense, radar, and superweapon is offline. Beats every
+		// other phase including the first barracks. Otherwise we'd see
+		// 5 unpowered Tesla coils sitting around while the AI builds
+		// tanks. Fires before phase 1 unconditionally.
+		if (!phase_locked && Power < Drain) {
+			if (try_phase(STRUCT_ADVANCED_POWER) || try_phase(STRUCT_POWER)) phase_locked = true;
+		}
+
+		if (!phase_locked && BQuantity[STRUCT_BARRACKS] + BQuantity[STRUCT_TENT] == 0) {
+			if (try_phase(STRUCT_BARRACKS) || try_phase(STRUCT_TENT)) phase_locked = true;
+		}
+		if (!phase_locked && BQuantity[STRUCT_REFINERY] == 0) {
+			if (try_phase(STRUCT_REFINERY)) phase_locked = true;
+		}
+		// Silo follows every refinery 1:1. If silo count is below
+		// refinery count, build a silo before doing anything else.
+		if (!phase_locked && BQuantity[STRUCT_REFINERY] > 0 &&
+		    BQuantity[STRUCT_STORAGE] < BQuantity[STRUCT_REFINERY]) {
+			if (try_phase(STRUCT_STORAGE)) phase_locked = true;
+		}
+		// Phase 2.5: build 2nd refinery RIGHT after the 1st so the
+		// economy can fund everything else without stalling.
+		if (!phase_locked && BQuantity[STRUCT_REFINERY] < 2 && !IsTiberiumShort) {
+			if (try_phase(STRUCT_REFINERY)) phase_locked = true;
+		}
+		// Silo for the 2nd refinery.
+		if (!phase_locked && BQuantity[STRUCT_REFINERY] > 0 &&
+		    BQuantity[STRUCT_STORAGE] < BQuantity[STRUCT_REFINERY]) {
+			if (try_phase(STRUCT_STORAGE)) phase_locked = true;
+		}
+		if (!phase_locked && BQuantity[STRUCT_WEAP] == 0) {
+			if (try_phase(STRUCT_WEAP)) phase_locked = true;
+		}
+		if (!phase_locked && BQuantity[STRUCT_RADAR] == 0) {
+			if (try_phase(STRUCT_RADAR)) phase_locked = true;
+		}
+		// 2nd war factory MUST come before defense interleaving — the
+		// defense rule was queueing turrets/tesla forever and locking
+		// the phase before WF#2 ever got a chance. Tank parallelism
+		// (rotation hack) is more valuable than another defensive ring.
+		if (!phase_locked && BQuantity[STRUCT_WEAP] < 2) {
+			if (try_phase(STRUCT_WEAP)) phase_locked = true;
+		}
+		// TECH CENTER also has to come before defense interleaving for
+		// the same reason — the AI was capping out at "lots of pillboxes"
+		// and never unlocking Mammoth/Chrono/superweapons. Once we have
+		// a war factory + radar, push tech immediately.
+		if (!phase_locked && BQuantity[STRUCT_RADAR] > 0 &&
+		    BQuantity[STRUCT_ADVANCED_TECH] + BQuantity[STRUCT_SOVIET_TECH] == 0) {
+			if (try_phase(STRUCT_SOVIET_TECH) || try_phase(STRUCT_ADVANCED_TECH)) phase_locked = true;
+		}
+		// SUPERWEAPONS one-at-a-time once tech exists. Iron Curtain
+		// (Soviet) / Chronosphere (Allied) / MSLO (both). Was deferred
+		// indefinitely by defense interleaving same as tech.
+		if (!phase_locked &&
+		    BQuantity[STRUCT_ADVANCED_TECH] + BQuantity[STRUCT_SOVIET_TECH] > 0) {
+			if (BQuantity[STRUCT_MSLO] == 0) {
+				if (try_phase(STRUCT_MSLO)) phase_locked = true;
+			} else if (BQuantity[STRUCT_IRON_CURTAIN] + BQuantity[STRUCT_CHRONOSPHERE] == 0) {
+				if (try_phase(STRUCT_IRON_CURTAIN) ||
+				    try_phase(STRUCT_CHRONOSPHERE)) phase_locked = true;
+			}
+		}
+		// MILESTONE DEFENSE QUOTA — defenses unlock in bursts at
+		// strategic milestones, otherwise stay quiet (don't starve
+		// tech/superweapon phases). td drops when defenses are killed,
+		// so the same quota auto-rebuilds destroyed turrets next tick.
+		//   1st WF complete    -> +3 defenses (initial perimeter)
+		//   2nd WF complete    -> +5 (full ring once production scales)
+		//   tech center        -> +3 (cover the HVT)
+		//   MSLO               -> +3 (cover superweapon #1)
+		//   IC/Chrono          -> +3 (cover superweapon #2)
+		// Cumulative max ~17 defenses across all milestones.
+		int defense_quota = 0;
+		if (BQuantity[STRUCT_WEAP] >= 1) defense_quota += 3;
+		if (BQuantity[STRUCT_WEAP] >= 2) defense_quota += 5;
+		if (BQuantity[STRUCT_ADVANCED_TECH] + BQuantity[STRUCT_SOVIET_TECH] > 0) defense_quota += 3;
+		if (BQuantity[STRUCT_MSLO] > 0) defense_quota += 3;
+		if (BQuantity[STRUCT_IRON_CURTAIN] + BQuantity[STRUCT_CHRONOSPHERE] > 0) defense_quota += 3;
+
+		if (!phase_locked && BQuantity[STRUCT_WEAP] >= 1) {
+			int td = (int)BQuantity[STRUCT_PILLBOX] + (int)BQuantity[STRUCT_CAMOPILLBOX]
+			       + (int)BQuantity[STRUCT_TURRET]  + (int)BQuantity[STRUCT_FLAME_TURRET]
+			       + (int)BQuantity[STRUCT_TESLA]
+			       + (int)BQuantity[STRUCT_SAM]    + (int)BQuantity[STRUCT_AAGUN];
+			if (td < defense_quota) {
+				// Heavy:light 2:1 rule for what to build.
+				// Heavy = Turret (Allied) OR Tesla (Soviet). Try the
+				// Allied option first; if it can't build (wrong faction)
+				// fall through to Tesla so Soviet gets real defense
+				// instead of stalling and dropping to flame turrets.
+				int heavy = (int)BQuantity[STRUCT_TURRET] + (int)BQuantity[STRUCT_TESLA];
+				int light = (int)BQuantity[STRUCT_PILLBOX] + (int)BQuantity[STRUCT_CAMOPILLBOX] + (int)BQuantity[STRUCT_FLAME_TURRET];
+				bool need_heavy = (heavy < light * 2 + 1);
+				// Full fallback chain so the defense NEVER silently fails
+				// — Soviet pre-tech AI was getting stuck because TURRET
+				// (Allied) and TESLA (needs Soviet Tech) both failed, so
+				// heavy queue never locked and defense phase skipped.
+				// Now always falls through to PILLBOX/FLAME if nothing
+				// heavier is buildable.
+				if (need_heavy) {
+					if (try_phase(STRUCT_TURRET) || try_phase(STRUCT_TESLA) ||
+					    try_phase(STRUCT_PILLBOX) || try_phase(STRUCT_FLAME_TURRET))
+						phase_locked = true;
+				} else {
+					if (try_phase(STRUCT_PILLBOX) || try_phase(STRUCT_FLAME_TURRET) ||
+					    try_phase(STRUCT_TURRET) || try_phase(STRUCT_TESLA))
+						phase_locked = true;
+				}
+			}
+		}
+		// 2nd refinery is now queued in phase 2.5 (right after the first
+		// one) to avoid mid-game resource starvation.
+		// First defense: prefer Turret > Tesla (need power) > Pillbox > Flame.
+		int total_def_now = BQuantity[STRUCT_PILLBOX] + BQuantity[STRUCT_CAMOPILLBOX]
+		                  + BQuantity[STRUCT_TURRET]  + BQuantity[STRUCT_FLAME_TURRET]
+		                  + BQuantity[STRUCT_TESLA];
+		if (!phase_locked && total_def_now == 0) {
+			// First defense priority: TURRET (Allied) -> TESLA (Soviet)
+			// -> PILLBOX -> FLAME. The TESLA insertion gives Soviet
+			// houses a proper anti-armor option instead of always
+			// landing on flame turrets.
+			if (try_phase(STRUCT_TURRET) || try_phase(STRUCT_TESLA) ||
+			    try_phase(STRUCT_PILLBOX) || try_phase(STRUCT_FLAME_TURRET))
+				phase_locked = true;
+		}
+		if (!phase_locked && BQuantity[STRUCT_REPAIR] == 0) {
+			if (try_phase(STRUCT_REPAIR)) phase_locked = true;
+		}
+		if (!phase_locked && BQuantity[STRUCT_BARRACKS] + BQuantity[STRUCT_TENT] < 2) {
+			if (try_phase(STRUCT_BARRACKS) || try_phase(STRUCT_TENT)) phase_locked = true;
+		}
+		if (!phase_locked && BQuantity[STRUCT_WEAP] < 2) {
+			if (try_phase(STRUCT_WEAP)) phase_locked = true;
+		}
+		if (!phase_locked && BQuantity[STRUCT_ADVANCED_TECH] + BQuantity[STRUCT_SOVIET_TECH] == 0) {
+			if (try_phase(STRUCT_ADVANCED_TECH) || try_phase(STRUCT_SOVIET_TECH)) phase_locked = true;
+		}
+
+		// Phase 10 (ongoing): keep refineries growing with the base.
+		// Each new refinery is paired with a silo (1:1).
+		{
+			int ref_target = (int)Round_Up(Rule.RefineryRatio * fixed(CurBuildings));
+			if (ref_target < 2) ref_target = 2;
+			if (!phase_locked && !IsTiberiumShort &&
+			    (int)BQuantity[STRUCT_REFINERY] < ref_target &&
+			    (int)BQuantity[STRUCT_REFINERY] < (int)Rule.RefineryLimit) {
+				if (try_phase(STRUCT_REFINERY)) phase_locked = true;
+			}
+		}
+		// Continuous silo follow-up.
+		if (!phase_locked && BQuantity[STRUCT_REFINERY] > 0 &&
+		    BQuantity[STRUCT_STORAGE] < BQuantity[STRUCT_REFINERY]) {
+			if (try_phase(STRUCT_STORAGE)) phase_locked = true;
+		}
+		// Past phase 10 -> let the maintenance rules below run normally.
 		HouseClass const * enemy = NULL;
 		if (Enemy != HOUSE_NONE) {
 			enemy = HouseClass::As_Pointer(Enemy);
@@ -5706,21 +9739,29 @@ int HouseClass::AI_Building(void)
 		level = Control.TechLevel;
 
 		/*
-		**	Try to build a power plant if there is insufficient power and there is enough
-		**	money available.
+		**	Power scaling — was MEDIUM regardless of severity, which let
+		**	tank/defense priorities beat it. Now urgency scales with how
+		**	close we are to brownout so 5 Teslas don't sit unpowered:
+		**	  Power < Drain                  -> CRITICAL (brownout NOW)
+		**	  Power < Drain + 50             -> HIGH     (about to brownout)
+		**	  Power < Drain + PowerSurplus   -> MEDIUM   (below buffer)
 		*/
+		UrgencyType power_urg = URGENCY_MEDIUM;
+		if (Power < Drain)              power_urg = URGENCY_CRITICAL;
+		else if (Power < Drain + 50)    power_urg = URGENCY_HIGH;
+
 		b = &BuildingTypeClass::As_Reference(STRUCT_ADVANCED_POWER);
 		if (Can_Build(b, ActLike) && Power <= Drain+Rule.PowerSurplus && b->Cost_Of() < money) {
 			choiceptr = BuildChoice.Alloc();
 			if (choiceptr != NULL) {
-				*choiceptr = BuildChoiceClass(BQuantity[STRUCT_REFINERY] == 0 ? URGENCY_LOW : URGENCY_MEDIUM, b->Type);
+				*choiceptr = BuildChoiceClass(power_urg, b->Type);
 			}
 		} else {
 			b = &BuildingTypeClass::As_Reference(STRUCT_POWER);
 			if (Can_Build(b, ActLike) && Power <= Drain+Rule.PowerSurplus && b->Cost_Of() < money) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
-					*choiceptr = BuildChoiceClass(BQuantity[STRUCT_REFINERY] == 0 ? URGENCY_LOW : URGENCY_MEDIUM, b->Type);
+					*choiceptr = BuildChoiceClass(power_urg, b->Type);
 				}
 			}
 		}
@@ -5777,15 +9818,28 @@ int HouseClass::AI_Building(void)
 		}
 
 		/*
-		**	Try to build one gap generator.
+		**	Gap generator build disabled -- player needs visibility for
+		**	debugging AI behavior.
 		*/
-		current = BQuantity[STRUCT_GAP];
-		if (current < 1 && Power_Fraction() >= 1 && hasincome) {
-			b = &BuildingTypeClass::As_Reference(STRUCT_GAP);
+
+		/*
+		**	Build silos for ore overflow capacity. Force 3 silos once we
+		**	have a refinery so harvesters never lose loads to overflow.
+		*/
+		// Old silo maintenance block disabled; silos are now chained
+		// 1:1 with refineries via the phase prioritizer above.
+
+		/*
+		**	Build a radar dome proactively as soon as we can (not gated on
+		**	any detected air threat). Radar is a prerequisite for tech
+		**	center / advanced units, so getting it early accelerates tech.
+		*/
+		if (BQuantity[STRUCT_RADAR] == 0) {
+			b = &BuildingTypeClass::As_Reference(STRUCT_RADAR);
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
-					*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
+					*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
 				}
 			}
 		}
@@ -5809,29 +9863,35 @@ int HouseClass::AI_Building(void)
 		**	Always build up some base defense.
 		*/
 		current = BQuantity[STRUCT_PILLBOX] + BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_TURRET] + BQuantity[STRUCT_FLAME_TURRET];
-		if (current < Round_Up(Rule.DefenseRatio*fixed(CurBuildings)) && current < (unsigned)Rule.DefenseLimit) {
-			b = &BuildingTypeClass::As_Reference(STRUCT_FLAME_TURRET);
-			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
-				choiceptr = BuildChoice.Alloc();
-				if (choiceptr != NULL) {
-					*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
-				}
-			} else {
-				if (Percent_Chance(50)) {
-					b = &BuildingTypeClass::As_Reference(STRUCT_PILLBOX);
-					if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
-						choiceptr = BuildChoice.Alloc();
-						if (choiceptr != NULL) {
-							*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
-						}
-					}
+		{
+			unsigned int defense_target = Round_Up(Rule.DefenseRatio*fixed(CurBuildings));
+			if (current < defense_target && current < (unsigned)Rule.DefenseLimit) {
+				UrgencyType def_urg = (current * 2 < defense_target) ? URGENCY_HIGH : URGENCY_MEDIUM;
+
+				// Composition rule: keep heavy defenses (turret + tesla)
+				// at TWICE the count of light defenses (pillbox/camo +
+				// flame). If we're below the 2:1 ratio, build heavy;
+				// otherwise build light.
+				int heavy = BQuantity[STRUCT_TURRET] + BQuantity[STRUCT_TESLA];
+				int light = BQuantity[STRUCT_PILLBOX] + BQuantity[STRUCT_CAMOPILLBOX] + BQuantity[STRUCT_FLAME_TURRET];
+				bool need_heavy = (heavy < light * 2 + 1);
+
+				StructType picks[3];
+				int npicks = 0;
+				if (need_heavy) {
+					picks[npicks++] = STRUCT_TURRET;        // Allied heavy
 				} else {
-					b = &BuildingTypeClass::As_Reference(STRUCT_TURRET);
+					picks[npicks++] = STRUCT_PILLBOX;       // Allied light
+					picks[npicks++] = STRUCT_FLAME_TURRET;  // Soviet light
+				}
+				for (int p = 0; p < npicks; p++) {
+					b = &BuildingTypeClass::As_Reference(picks[p]);
 					if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 						choiceptr = BuildChoice.Alloc();
 						if (choiceptr != NULL) {
-							*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
+							*choiceptr = BuildChoiceClass(def_urg, b->Type);
 						}
+						break;
 					}
 				}
 			}
@@ -5896,19 +9956,28 @@ int HouseClass::AI_Building(void)
 		/*
 		**	Advanced base defense would be good.
 		*/
-		current = BQuantity[STRUCT_TESLA];
-		if (current < Round_Up(Rule.TeslaRatio*fixed(CurBuildings)) && current < (unsigned)Rule.TeslaLimit) {
-			b = &BuildingTypeClass::As_Reference(STRUCT_TESLA);
-			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
-				choiceptr = BuildChoice.Alloc();
-				if (choiceptr != NULL) {
-					*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
+		{
+			unsigned int tesla_current = BQuantity[STRUCT_TESLA];
+			unsigned int tesla_target  = Round_Up(Rule.TeslaRatio*fixed(CurBuildings));
+			if (tesla_current < tesla_target && tesla_current < (unsigned)Rule.TeslaLimit) {
+				b = &BuildingTypeClass::As_Reference(STRUCT_TESLA);
+				// Loosened power gate: Tesla queues even when power is
+				// near full (>= 80%) instead of strictly full. The phased
+				// prioritizer handles power-plant builds in parallel so
+				// we'll be back to 100% by the time the Tesla finishes.
+				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= fixed(8, 10)) {
+					choiceptr = BuildChoice.Alloc();
+					if (choiceptr != NULL) {
+						UrgencyType tesla_urg = (tesla_current == 0) ? URGENCY_HIGH : URGENCY_MEDIUM;
+						*choiceptr = BuildChoiceClass(tesla_urg, b->Type);
+					}
 				}
 			}
 		}
 
 		/*
-		**	Build a tech center as soon as possible.
+		**	Build a tech center as soon as possible. HIGH urgency so it
+		**	beats the routine infrastructure choices at MEDIUM.
 		*/
 		current = BQuantity[STRUCT_ADVANCED_TECH] + BQuantity[STRUCT_SOVIET_TECH];
 		if (current < 1) {
@@ -5916,14 +9985,41 @@ int HouseClass::AI_Building(void)
 			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr != NULL) {
-					*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
+					*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
 				}
 			} else {
 				b = &BuildingTypeClass::As_Reference(STRUCT_SOVIET_TECH);
 				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
 					choiceptr = BuildChoice.Alloc();
 					if (choiceptr != NULL) {
-						*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
+						*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
+					}
+				}
+			}
+		}
+
+		/*
+		**	Build superweapons once we have the prerequisites and spare cash.
+		**	Default AI never built these; they now get added to the build-choice
+		**	pool with MEDIUM urgency so they compete with other mid-game
+		**	priorities.  Targeting of nukes/chrono/iron already works via
+		**	Special_Weapon_AI once the structure exists.
+		*/
+		// Once we have a tech center, superweapons are HIGH priority so
+		// they actually get built. Queue one at a time (most strategic
+		// first) so we don't flood BuildChoice with all three.
+		if (BQuantity[STRUCT_ADVANCED_TECH] > 0 || BQuantity[STRUCT_SOVIET_TECH] > 0) {
+			StructType sw_target = STRUCT_NONE;
+			if (BQuantity[STRUCT_MSLO] < 1)                     sw_target = STRUCT_MSLO;
+			else if (BQuantity[STRUCT_IRON_CURTAIN] < 1)        sw_target = STRUCT_IRON_CURTAIN;
+			else if (BQuantity[STRUCT_CHRONOSPHERE] < 1)        sw_target = STRUCT_CHRONOSPHERE;
+
+			if (sw_target != STRUCT_NONE) {
+				b = &BuildingTypeClass::As_Reference(sw_target);
+				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome) && Power_Fraction() >= 1) {
+					choiceptr = BuildChoice.Alloc();
+					if (choiceptr != NULL) {
+						*choiceptr = BuildChoiceClass(URGENCY_HIGH, b->Type);
 					}
 				}
 			}
@@ -5967,21 +10063,45 @@ int HouseClass::AI_Building(void)
 			}
 		}
 
-#ifdef OLD
 		/*
-		**	Build a repair bay if there isn't one already available.
+		**	Build a service depot so we can repair and also produce MCVs.
 		*/
 		current = BQuantity[STRUCT_REPAIR];
 		if (current == 0) {
 			b = &BuildingTypeClass::As_Reference(STRUCT_REPAIR);
-			if (Can_Build(b, ActLike) && b->Cost_Of() < money) {
+			if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
 				choiceptr = BuildChoice.Alloc();
 				if (choiceptr) {
 					*choiceptr = BuildChoiceClass(URGENCY_MEDIUM, b->Type);
 				}
 			}
 		}
-#endif
+
+		/*
+		**	Naval production (AI-Boost2 #9/#10). If the AI is in a naval
+		**	strategy mode or has detected enemy naval presence, queue up a
+		**	Sub Pen or Ship Yard. Priority scales with strategy aggression.
+		*/
+		{
+			bool want_naval = AIDetectedNavalWar ||
+			                  AIBoostStrategyMode == AI_STRATEGY_NAVAL_MIX ||
+			                  AIBoostStrategyMode == AI_STRATEGY_NAVAL_RUSH;
+			UrgencyType naval_urgency = URGENCY_NONE;
+			if (AIBoostStrategyMode == AI_STRATEGY_NAVAL_RUSH) naval_urgency = URGENCY_HIGH;
+			else if (AIBoostStrategyMode == AI_STRATEGY_NAVAL_MIX) naval_urgency = URGENCY_MEDIUM;
+			else if (AIDetectedNavalWar) naval_urgency = URGENCY_MEDIUM;
+
+			if (want_naval && naval_urgency != URGENCY_NONE &&
+			    BQuantity[STRUCT_SUB_PEN] == 0 && BQuantity[STRUCT_SHIP_YARD] == 0) {
+				StructType want = (ActLike == HOUSE_USSR || ActLike == HOUSE_UKRAINE)
+				                     ? STRUCT_SUB_PEN : STRUCT_SHIP_YARD;
+				b = &BuildingTypeClass::As_Reference(want);
+				if (Can_Build(b, ActLike) && (b->Cost_Of() < money || hasincome)) {
+					choiceptr = BuildChoice.Alloc();
+					if (choiceptr) *choiceptr = BuildChoiceClass(naval_urgency, want);
+				}
+			}
+		}
 
 		/*
 		**	Pick the choice that is the most urgent.
@@ -5997,6 +10117,13 @@ int HouseClass::AI_Building(void)
 		if (best != URGENCY_NONE) {
 			BuildStructure = BuildChoice.Ptr(bestindex)->Structure;
 		}
+
+		// LLM no longer drives building selection — the in-game AI's
+		// urgency ladder handles base economy, power, and defenses
+		// reliably. Splitting responsibility here let the model keep
+		// suggesting weird tech/superweapons while ignoring core needs.
+		// The LLM still owns offensive unit selection + attack timing +
+		// target choice; see AI_Unit and AI_Attack below.
 	}
 
 	return(TICKS_PER_SECOND);
@@ -6021,16 +10148,74 @@ int HouseClass::AI_Unit(void)
 {
 	assert(Houses.ID(this) == ID);
 
+	// Primary-factory rotation MUST run on every call, BEFORE any early
+	// return — otherwise rotation only advances when BuildUnit clears
+	// (i.e. once per build complete), so only WF#1 is ever primary and
+	// production is serial. Moving rotation above the BuildUnit check
+	// lets every WF take a turn even while a tank is in flight elsewhere.
+	if (!IsHuman) {
+		AICurrentNrOfWEAPs = (int)BQuantity[STRUCT_WEAP];
+		AICurrentSelectedWeap++;
+		if (AICurrentSelectedWeap > AICurrentNrOfWEAPs || AICurrentSelectedWeap < 1) {
+			AICurrentSelectedWeap = 1;
+		}
+	}
+
 	if (BuildUnit != UNIT_NONE) return(TICKS_PER_SECOND);
 	if (CurUnits >= Control.MaxUnit) return(TICKS_PER_SECOND);
 
 	/*
 	**	A computer controlled house will try to build a replacement
-	**	harvester if possible.
+	**	harvester if possible. LLM ABB / SIEGE_PREP preempt harvester
+	**	force-build when the economy has enough harvesters per refinery
+	**	(>=1 each) — without this, harvester replacement runs every
+	**	AI_Unit tick on a 2-WF base and the LLM tank override never
+	**	gets to run. Critical-recovery harvester rebuild (no harvesters
+	**	at all) still fires unconditionally below.
 	*/
-	if (IQ >= Rule.IQHarvester && !IsTiberiumShort && !IsHuman && BQuantity[STRUCT_REFINERY] > UQuantity[UNIT_HARVESTER] && Difficulty != DIFF_HARD) {
-		if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
-			BuildUnit = UNIT_HARVESTER;
+	{
+		// Default harvester target = one per refinery (matches what
+		// refineries spawn). Once we have 2+ war factories, target +2
+		// extra so the economy can fund the upcoming tank + defense
+		// production push.
+		int harvester_target = (int)BQuantity[STRUCT_REFINERY];
+		if (BQuantity[STRUCT_WEAP] >= 2) {
+			harvester_target += 2;
+		}
+		bool llm_wants_tanks = false;
+		if (!IsHuman) {
+			LLMAdvice adv = LLMAdvisor_Snapshot_Advice(this->ID);
+			bool fresh = (adv.ReceivedTickMs != 0 &&
+				(GetTickCount() - adv.ReceivedTickMs) < 45000);
+			if (fresh && (adv.Strategy == AISTRAT_ABB ||
+			              adv.Strategy == AISTRAT_SIEGE_PREP ||
+			              adv.Strategy == AISTRAT_PUSH_BUILDING ||
+			              adv.Strategy == AISTRAT_PUSH_UNIT)) {
+				llm_wants_tanks = true;
+			}
+		}
+		bool harvester_critical =
+			(int)UQuantity[UNIT_HARVESTER] < (int)BQuantity[STRUCT_REFINERY];
+		if (IQ >= Rule.IQHarvester && !IsTiberiumShort && !IsHuman &&
+		    harvester_target > (int)UQuantity[UNIT_HARVESTER] &&
+		    (harvester_critical || !llm_wants_tanks)) {
+			if (UnitTypeClass::As_Reference(UNIT_HARVESTER).Level <= (unsigned)Control.TechLevel) {
+				BuildUnit = UNIT_HARVESTER;
+				return(TICKS_PER_SECOND);
+			}
+		}
+	}
+
+	/*
+	**	Replacement MCV: only build one if we have ZERO Construction Yards
+	**	(we lost ours and need to redeploy). If a CY exists, an MCV is
+	**	wasted spend.
+	*/
+	if (!IsHuman && BQuantity[STRUCT_CONST] == 0 && BQuantity[STRUCT_WEAP] > 0 &&
+	    UQuantity[UNIT_MCV] == 0 && Available_Money() > 2500) {
+		if (Can_Build(&UnitTypeClass::As_Reference(UNIT_MCV), Class->House) &&
+		    UnitTypeClass::As_Reference(UNIT_MCV).Level <= (unsigned)Control.TechLevel) {
+			BuildUnit = UNIT_MCV;
 			return(TICKS_PER_SECOND);
 		}
 	}
@@ -6117,31 +10302,150 @@ int HouseClass::AI_Unit(void)
 
 	if (IsBaseBuilding) {
 
-		int counter[UNIT_COUNT];
-		int total = 0;
-		UnitType index;
-		for (index = UNIT_FIRST; index < UNIT_COUNT; index++) {
+		// Gather buildable armed non-harvester units with their Cost_Of()
+		// values. Highest cost is used as a proxy for "strongest".
+		struct ArmedEntry { UnitType type; int cost; };
+		ArmedEntry armed[UNIT_COUNT];
+		int armed_count = 0;
+		UnitType unarmed[UNIT_COUNT];
+		int unarmed_count = 0;
+
+		for (UnitType index = UNIT_FIRST; index < UNIT_COUNT; index++) {
 			UnitTypeClass const * utype = &UnitTypeClass::As_Reference(index);
-			if (Can_Build(utype, ActLike) && utype->Type != UNIT_HARVESTER) {
-				if (utype->PrimaryWeapon != NULL) {
-					counter[index] = 20;
-				} else {
-					counter[index] = 1;
-				}
+			if (!Can_Build(utype, ActLike)) continue;
+			if (index == UNIT_HARVESTER) continue;
+			// Ban special-use units the AI can't operate meaningfully.
+			if (index == UNIT_MAD) continue;        // Timequake tank
+			if (index == UNIT_MINELAYER) continue;  // Minelayer (no AI mine logic)
+#ifdef FIXIT_CSII
+			if (index == UNIT_DEMOTRUCK) continue;  // fragile + slow + AI can't escort properly
+#endif
+			if (utype->PrimaryWeapon != NULL) {
+				armed[armed_count].type = index;
+				int eff_cost = utype->Cost_Of();
+				// Effective-cost penalty for niche / fragile units so the
+				// "most expensive armed" picker doesn't default to them.
+				// CHRONO_TANK ($2400 base) is fragile and Allied has no
+				// mammoth — without this the picker would pick chrono and
+				// the AI would field a few weak teleporters instead of a
+				// horde of medium tanks. Push effective cost below medium.
+#ifdef FIXIT_CSII
+				if (index == UNIT_CHRONOTANK) eff_cost = 700;  // < MTANK2 $800
+				if (index == UNIT_TESLATANK)  eff_cost = (eff_cost * 8) / 10; // slight demote, still ok
+#endif
+				armed[armed_count].cost = eff_cost;
+				armed_count++;
 			} else {
-				counter[index] = 0;
+				unarmed[unarmed_count++] = index;
 			}
-			total += counter[index];
 		}
 
-		if (total > 0) {
-			int choice = Random_Pick(0, total-1);
-			for (index = UNIT_FIRST; index < UNIT_COUNT; index++) {
-				if (choice < counter[index]) {
-					BuildUnit = index;
+		// Sort armed list by cost DESCENDING (simple insertion sort).
+		for (int i = 1; i < armed_count; i++) {
+			ArmedEntry key = armed[i];
+			int j = i - 1;
+			while (j >= 0 && armed[j].cost < key.cost) {
+				armed[j+1] = armed[j];
+				j--;
+			}
+			armed[j+1] = key;
+		}
+
+		// FACTION BUILD WHEEL — rotate through a weighted mix of unit
+		// types so the AI fields combined arms instead of mass-anything.
+		// Mammoth/Tesla are powerful but each can only target ONE thing,
+		// so a swarm of mediums + a mammoth + V2 support is way stronger
+		// than 5 mammoths in a clump. Each AI_Unit call advances the
+		// wheel; first buildable+affordable hit wins; falls back to
+		// armed[0] if nothing in the wheel works.
+		struct WheelEntry { UnitType type; int weight; };
+		bool is_soviet = (Class->House == HOUSE_USSR ||
+		                  Class->House == HOUSE_UKRAINE);
+		// Wheel skewed harder toward heavy armor — APC dropped, tank
+		// weights bumped. With AI build speed doubled and rotation
+		// parallelizing, this wheel produces ~10 tanks/min for a 4-WF
+		// AI vs ~4-5/min before. Combined arms still preserved via
+		// V2/ARTY siege weight.
+		static WheelEntry const SOVIET_WHEEL[] = {
+			{ UNIT_HTANK,        4 },  // Mammoth (anchor, +1)
+#ifdef FIXIT_CSII
+			{ UNIT_TESLATANK,    3 },  // Tesla Tank (+1)
+#endif
+			{ UNIT_V2_LAUNCHER,  2 },  // V2 (siege)
+			{ UNIT_MTANK,        4 },  // Heavy (workhorse, +1)
+		};
+		static WheelEntry const ALLIED_WHEEL[] = {
+			{ UNIT_MTANK2,       6 },  // Medium (workhorse, mass +2)
+#ifdef FIXIT_CSII
+			{ UNIT_CHRONOTANK,   1 },  // Chrono (niche)
+#endif
+			{ UNIT_ARTY,         2 },  // Artillery (siege)
+			{ UNIT_LTANK,        2 },  // Light (cheap fast, +1)
+		};
+		WheelEntry const * wheel = is_soviet ? SOVIET_WHEEL : ALLIED_WHEEL;
+		int wheel_count = is_soviet
+			? (int)(sizeof(SOVIET_WHEEL) / sizeof(SOVIET_WHEEL[0]))
+			: (int)(sizeof(ALLIED_WHEEL) / sizeof(ALLIED_WHEEL[0]));
+
+		// Flatten weighted wheel into a slot table (max 24 slots).
+		UnitType slots[24];
+		int slot_count = 0;
+		for (int w = 0; w < wheel_count && slot_count < 24; w++) {
+			for (int n = 0; n < wheel[w].weight && slot_count < 24; n++) {
+				slots[slot_count++] = wheel[w].type;
+			}
+		}
+
+		// Walk the wheel from current step. First buildable+affordable wins.
+		BuildUnit = UNIT_NONE;
+		if (slot_count > 0) {
+			for (int s = 0; s < slot_count; s++) {
+				UnitType pick = slots[(AIUnitWheelStep + s) % slot_count];
+				UnitTypeClass const * pt = &UnitTypeClass::As_Reference(pick);
+				if (Can_Build(pt, ActLike) && pt->Cost_Of() <= Available_Money()) {
+					BuildUnit = pick;
+					AIUnitWheelStep = (AIUnitWheelStep + s + 1) % slot_count;
 					break;
 				}
-				choice -= counter[index];
+			}
+		}
+		// If nothing in the wheel was buildable, fall back to top armed
+		// (early game before tech, or off-faction wheel mismatch).
+		if (BuildUnit == UNIT_NONE) {
+			if (armed_count > 0) BuildUnit = armed[0].type;
+			else if (unarmed_count > 0) BuildUnit = unarmed[0];
+		}
+
+		// LLM advisor override: take the strategy's pick if buildable +
+		// affordable. SIEGE_PREP specifically tries V2_LAUNCHER (Soviet)
+		// then ARTILLERY (Allied) so the strategy works for both factions
+		// without the parser needing to know the faction.
+		{
+			LLMAdvice advice = LLMAdvisor_Snapshot_Advice(this->ID);
+			if (advice.CancelUnit) {
+				Abandon_Production(RTTI_UNITTYPE);
+				BuildUnit = UNIT_NONE;
+			}
+			UnitType picks[8];
+			int npicks = 0;
+			if (advice.Strategy == AISTRAT_SIEGE_PREP) {
+				picks[npicks++] = UNIT_V2_LAUNCHER;
+				picks[npicks++] = UNIT_ARTY;
+			} else if (advice.Strategy == AISTRAT_ABB) {
+				// ABB now means "trust the engine wheel's mixed pick".
+				// Was previously a single-pick chain (always Mammoth)
+				// which produced clumps of identical units. The wheel
+				// already gave us combined arms — leave BuildUnit alone.
+				// (Empty picks array → no override below.)
+			} else if (advice.BuildNext != UNIT_NONE) {
+				picks[npicks++] = advice.BuildNext;
+			}
+			for (int p = 0; p < npicks; p++) {
+				UnitTypeClass const * sug = &UnitTypeClass::As_Reference(picks[p]);
+				if (Can_Build(sug, ActLike) && sug->Cost_Of() <= Available_Money()) {
+					BuildUnit = picks[p];
+					break;
+				}
 			}
 		}
 	}
@@ -6153,11 +10457,23 @@ int HouseClass::AI_Unit(void)
 int HouseClass::AI_Vessel(void)
 {
 	assert(Houses.ID(this) == ID);
-	if (BuildVessel != VESSEL_NONE) return(TICKS_PER_SECOND);
 
-	if (CurVessels >= Control.MaxVessel) {
-		return(TICKS_PER_SECOND);
+	// Rotation must run before early-return (see AI_Unit fix above).
+	if (!IsHuman) {
+		AICurrentNrOfSubPens = (int)BQuantity[STRUCT_SUB_PEN];
+		AICurrentNrOfShipYards = (int)BQuantity[STRUCT_SHIP_YARD];
+		AICurrentSelectedSubPen++;
+		if (AICurrentSelectedSubPen > AICurrentNrOfSubPens || AICurrentSelectedSubPen < 1) {
+			AICurrentSelectedSubPen = 1;
+		}
+		AICurrentSelectedShipYard++;
+		if (AICurrentSelectedShipYard > AICurrentNrOfShipYards || AICurrentSelectedShipYard < 1) {
+			AICurrentSelectedShipYard = 1;
+		}
 	}
+
+	if (BuildVessel != VESSEL_NONE) return(TICKS_PER_SECOND);
+	if (CurVessels >= Control.MaxVessel) return(TICKS_PER_SECOND);
 
 	if (Session.Type == GAME_NORMAL) {
 
@@ -6277,6 +10593,20 @@ int HouseClass::AI_Infantry(void)
 {
 	assert(Houses.ID(this) == ID);
 
+	// Rotation must run before early-return (see AI_Unit fix above).
+	if (!IsHuman) {
+		AICurrentNrOfBarracks = (int)BQuantity[STRUCT_BARRACKS];
+		AICurrentNrOfTents = (int)BQuantity[STRUCT_TENT];
+		AICurrentSelectedBarrack++;
+		if (AICurrentSelectedBarrack > AICurrentNrOfBarracks || AICurrentSelectedBarrack < 1) {
+			AICurrentSelectedBarrack = 1;
+		}
+		AICurrentSelectedTent++;
+		if (AICurrentSelectedTent > AICurrentNrOfTents || AICurrentSelectedTent < 1) {
+			AICurrentSelectedTent = 1;
+		}
+	}
+
 	if (BuildInfantry != INFANTRY_NONE) return(TICKS_PER_SECOND);
 	if (CurInfantry >= Control.MaxInfantry) return(TICKS_PER_SECOND);
 
@@ -6346,7 +10676,8 @@ int HouseClass::AI_Infantry(void)
 		InfantryType bestlist[INFANTRY_COUNT];
 		for (InfantryType utype = INFANTRY_FIRST; utype < INFANTRY_COUNT; utype++) {
 
-			if (utype != INFANTRY_DOG || !(IScan & INFANTRYF_DOG)) {
+			// Dogs were previously excluded via a bogus gate -- allow them.
+			{
 				if (counter[utype] > 0 && Can_Build(&InfantryTypeClass::As_Reference(utype), Class->House) && InfantryTypeClass::As_Reference(utype).Cost_Of() <= Available_Money()) {
 					if (bestval == -1 || bestval < counter[utype]) {
 						bestval = counter[utype];
@@ -6383,33 +10714,56 @@ int HouseClass::AI_Infantry(void)
 		} typetrack[INFANTRY_COUNT];
 		int count = 0;
 		int total = 0;
+
+		// Scale the infantry-per-building cap down as tech matures. Early
+		// game we want infantry-heavy forces; once the tech center (and
+		// later superweapons) exists the AI should tilt its spend toward
+		// vehicles for firepower and survivability.
+		int inf_scale_pct = 100;
+		if (BQuantity[STRUCT_ADVANCED_TECH] > 0 || BQuantity[STRUCT_SOVIET_TECH] > 0) {
+			inf_scale_pct = 50;
+		}
+		if (BQuantity[STRUCT_MSLO] > 0 || BQuantity[STRUCT_CHRONOSPHERE] > 0 || BQuantity[STRUCT_IRON_CURTAIN] > 0) {
+			inf_scale_pct = 30;
+		}
+		int inf_limit = (int)(CurBuildings * Rule.InfantryBaseMult);
+		inf_limit = (inf_limit * inf_scale_pct) / 100;
+
 		for (InfantryType index = INFANTRY_FIRST; index < INFANTRY_COUNT; index++) {
 			if (Can_Build(&InfantryTypeClass::As_Reference(index), ActLike) && InfantryTypeClass::As_Reference(index).Level <= (unsigned)Control.TechLevel) {
 				typetrack[count].Value = 0;
 #ifdef FIXIT_CSII	//	checked - ajw 9/28/98 This looks like a potential bug. It is prob. for save game format compatibility.
 				int clipindex = index;
 				if (clipindex >= INFANTRY_RA_COUNT) clipindex -= INFANTRY_RA_COUNT;
-				if ((enemy != NULL && enemy->IQuantity[clipindex] > IQuantity[clipindex]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult) {
+				if ((enemy != NULL && enemy->IQuantity[clipindex] > IQuantity[clipindex]) || Available_Money() > Rule.InfantryReserve || (int)CurInfantry < inf_limit) {
 #else
-				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index]) || Available_Money() > Rule.InfantryReserve || CurInfantry < CurBuildings * Rule.InfantryBaseMult) {
+				if ((enemy != NULL && enemy->IQuantity[index] > IQuantity[index]) || Available_Money() > Rule.InfantryReserve || (int)CurInfantry < inf_limit) {
 #endif
 
 					switch (index) {
-						case INFANTRY_E1:
-							typetrack[count].Value = 3;
+						// Grunt infantry mostly zeroed — they get vaporized by
+						// Tesla coils. EXCEPT rocket soldiers (E3): their
+						// Dragon was buffed 1.5×, giving them real anti-armor
+						// + anti-air punch. Keep a modest weight so the AI
+						// fields a few of them to screen enemy tanks + heli.
+						case INFANTRY_E1:  // rifleman
+						case INFANTRY_E2:  // grenadier
+						case INFANTRY_E4:  // flamer
+							typetrack[count].Value = 0;
 							break;
-
-						case INFANTRY_E2:
-							typetrack[count].Value = 5;
+						case INFANTRY_E3: { // rocket soldier — buffed Dragon
+							// Target ~1 rocket soldier per 2 vehicles (enemy
+							// armor check) or 4 total infantry. Cap at 6 so
+							// barracks output still has room for specialists.
+							int rocket_target = 4;
+							int armor_cnt = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER];
+							if (armor_cnt >= 4) rocket_target = armor_cnt / 2;
+							if (rocket_target > 6) rocket_target = 6;
+							if ((int)IQuantity[INFANTRY_E3] < rocket_target) {
+								typetrack[count].Value = 3;
+							}
 							break;
-
-						case INFANTRY_E3:
-							typetrack[count].Value = 2;
-							break;
-
-						case INFANTRY_E4:
-							typetrack[count].Value = 5;
-							break;
+						}
 
 						case INFANTRY_RENOVATOR:
 							if (CurInfantry > 5) {
@@ -6419,6 +10773,57 @@ int HouseClass::AI_Infantry(void)
 
 						case INFANTRY_TANYA:
 							typetrack[count].Value = 1 - max(IQuantity[index], 0);
+							break;
+
+						case INFANTRY_DOG:
+							// Keep 2-3 dogs around if we've built kennel(s).
+							if (BQuantity[STRUCT_KENNEL] > 0 && IQuantity[index] < 3) {
+								typetrack[count].Value = 3;
+							}
+							break;
+
+						case INFANTRY_MEDIC: {
+							// Target ratio: ~1 medic per 15 combat infantry.
+							// Hard cap at 3 medics regardless of army size —
+							// infantry doesn't scale that high in this mod
+							// (grunts are deprioritized) so more is waste.
+							int combat_inf = (int)CurInfantry - (int)IQuantity[INFANTRY_MEDIC];
+							int target_medics = combat_inf / 15;
+							if (combat_inf >= 8 && target_medics < 1) target_medics = 1;
+							if (target_medics > 3) target_medics = 3;
+							if ((int)IQuantity[index] < target_medics) typetrack[count].Value = 1;
+							break;
+						}
+
+#ifdef FIXIT_CSII
+						case INFANTRY_MECHANIC: {
+							// CRITICAL: IQuantity is sized [INFANTRY_RA_COUNT]
+							// = INFANTRY_SHOCK. INFANTRY_MECHANIC sits past
+							// that bound, so IQuantity[INFANTRY_MECHANIC]
+							// reads garbage and previous "cap" checks were
+							// no-ops — that's why the AI ended up with 5+
+							// mechanics. Count by walking the Infantry list
+							// directly for this house.
+							int mech_count = 0;
+							for (int ii = 0; ii < Infantry.Count(); ii++) {
+								InfantryClass * inf = Infantry.Ptr(ii);
+								if (inf == NULL || inf->IsInLimbo) continue;
+								if ((HouseClass *)inf->House != this) continue;
+								if (*inf == INFANTRY_MECHANIC) mech_count++;
+							}
+							int armor_count = (int)CurUnits - (int)UQuantity[UNIT_HARVESTER];
+							int target_mechs = armor_count / 10;
+							if (target_mechs > 3) target_mechs = 3;
+							if (mech_count < target_mechs) typetrack[count].Value = 1;
+							break;
+						}
+#endif
+
+						case INFANTRY_THIEF:
+							// Single thief to harass enemy economy (AI-Boost2).
+							if ((int)IQuantity[INFANTRY_THIEF] < 1) {
+								typetrack[count].Value = 1;
+							}
 							break;
 
 						default:
@@ -6612,16 +11017,26 @@ void HouseClass::Tracking_Remove(TechnoClass const * techno)
 #endif
 				IQuantity[type]--;
 			}
+			if (((InfantryTypeClass const &)techno->Class_Of()).Type == INFANTRY_TANYA) {
+				IsRecalcNeeded = true;   // sidebar may need to re-enable Tanya
+			}
 			break;
 
-		case RTTI_UNIT:
+		case RTTI_UNIT: {
 			CurUnits--;
-			type = ((UnitTypeClass const &)techno->Class_Of()).Type;
+			UnitType raw_unit = ((UnitTypeClass const &)techno->Class_Of()).Type;
+			type = raw_unit;
 #ifdef FIXIT_CSII	//	checked - ajw 9/28/98
 			if (type >= UNIT_RA_COUNT) type -= UNIT_RA_COUNT;
 #endif
 			UQuantity[type]--;
+#ifdef FIXIT_PHASETRANSPORT
+			if (raw_unit == UNIT_PHASE) {
+				IsRecalcNeeded = true;   // sidebar may need to re-enable Phase
+			}
+#endif
 			break;
+		}
 
 		case RTTI_VESSEL:
 			CurVessels--;
@@ -6702,6 +11117,9 @@ void HouseClass::Tracking_Add(TechnoClass const * techno)
 				}
 				IScan |= (1L << infantry);
 			}
+			if (infantry == INFANTRY_TANYA) {
+				IsRecalcNeeded = true;   // refresh sidebar to enforce 2-cap
+			}
 			break;
 
 		case RTTI_UNIT:
@@ -6715,6 +11133,13 @@ void HouseClass::Tracking_Add(TechnoClass const * techno)
 			UQuantity[unit]++;
 #endif
 			UScan |= (1L << unit);
+#ifdef FIXIT_PHASETRANSPORT
+			// Phase Transport hits its 2-cap -> trigger sidebar refresh
+			// so Can_Build is reconsulted and the icon greys out.
+			if (unit == UNIT_PHASE) {
+				IsRecalcNeeded = true;
+			}
+#endif
 			if (Session.Type == GAME_INTERNET) {
 				UnitTotals->Increment_Unit_Total(techno->Class_Of().ID);
 			}
@@ -7135,7 +11560,16 @@ TARGET HouseClass::Find_Juicy_Target(COORDINATE coord) const
 
 			if (unit->Anti_Air()) val *= 2;
 
-			if (*unit == UNIT_HARVESTER) val /= 2;
+			if (*unit == UNIT_HARVESTER) {
+				// HARVESTERS ARE NOT TARGETS. Stock RA gave harvesters
+				// 2x preference (val /= 2) so roving attackers veered off
+				// to chase them — looked silly and wasted attack waves on
+				// soft non-threats. Now harvesters are heavily DE-
+				// prioritized (val *= 4) so the AI ignores them in favor
+				// of real combat units. The hunt-mode roll is also
+				// disabled (see AIHarvesterHuntMadness=0 default below).
+				val *= 4;
+			}
 
 			if (value == 0 || val < value) {
 				value = val;
@@ -7880,6 +12314,30 @@ CELL HouseClass::Find_Cell_In_Zone(TechnoClass const * techno, ZoneType zone) co
 	TechnoTypeClass const * ttype = techno->Techno_Type_Class();
 
 	/*
+	**	Split placement policy by building role:
+	**	- Air defense (AA-only): cluster near valuable structures (CY, War
+	**	  Factory, Refineries, tech centers) so key assets are covered.
+	**	- Ground defense (anti-armor/anti-infantry): push to the outer edge
+	**	  of the requested zone so they ring the base.
+	*/
+	bool perimeter = false;
+	bool aa_cluster = false;
+	bool refinery_to_ore = false;
+	if (techno->What_Am_I() == RTTI_BUILDING) {
+		BuildingClass const * bb = (BuildingClass const *)techno;
+		int aa = bb->Anti_Air();
+		int ag = bb->Anti_Armor() + bb->Anti_Infantry();
+		if (aa && !ag) {
+			aa_cluster = true;
+		} else if (aa || ag) {
+			perimeter = true;
+		}
+		if (*bb == STRUCT_REFINERY) {
+			refinery_to_ore = true;
+		}
+	}
+
+	/*
 	**	Pick a random location within the zone specified.
 	*/
 	CELL trycell = Random_Cell_In_Zone(zone);
@@ -7890,13 +12348,67 @@ CELL HouseClass::Find_Cell_In_Zone(TechnoClass const * techno, ZoneType zone) co
 	}
 
 	/*
+	**	Require that candidate cells share the pathfinding zone of the base
+	**	center. Without this, the AI will happily drop buildings on an
+	**	isolated patch of map (other side of a river, tiny beach, etc.) and
+	**	then have no way to get units to/from them.
+	*/
+	int basezone = -1;
+	if (Center != 0) {
+		CELL ccell = Coord_Cell(Center);
+		if ((unsigned)ccell < MAP_CELL_TOTAL) {
+			basezone = Map[ccell].Zones[MZONE_NORMAL];
+		}
+	}
+
+	/*
+	**	Constrain placement to a 25-cell box around the Construction Yard
+	**	once the base has grown beyond that footprint, so the AI doesn't
+	**	keep sprawling outward into indefensible distant pockets. If we
+	**	have no CY (base doesn't really exist) skip the check.
+	*/
+	int cy_x = -1, cy_y = -1;
+	int const MAX_BASE_RADIUS_CELLS = 15;   // tightened from 25
+	BuildingClass * cy = Find_Building(STRUCT_CONST);
+	if (cy != NULL && !cy->IsInLimbo) {
+		CELL cy_cell = Coord_Cell(cy->Center_Coord());
+		cy_x = Cell_X(cy_cell);
+		cy_y = Cell_Y(cy_cell);
+	}
+
+	/*
 	**	Find a legal placement position as close as possible to the picked location while still
 	**	remaining within the zone.
 	*/
 	for (CELL cell = 0; cell < MAP_CELL_TOTAL; cell++) {
-//		if (Map.In_Radar(cell)) {
-		if (Map.In_Radar(cell) && Which_Zone(cell) != ZONE_NONE) {
+		// Ground defenses require the requested zone; AA defenses work in
+		// any base zone (including CORE so they can snuggle up to the CY).
+		bool zone_ok = perimeter ? (Which_Zone(cell) == zone)
+		                         : (Which_Zone(cell) != ZONE_NONE);
+		if (Map.In_Radar(cell) && zone_ok) {
 			bool ok = ttype->Legal_Placement(cell);
+
+			/*
+			**	Reject cells on an isolated pathfinding island (e.g. across a
+			**	river from the base). We compare MZONE_NORMAL which is what
+			**	ground units use.
+			*/
+			if (ok && basezone >= 0 && Map[cell].Zones[MZONE_NORMAL] != basezone) {
+				ok = false;
+			}
+
+			/*
+			**	Hard cap: stay within MAX_BASE_RADIUS_CELLS of the CY.
+			**	Once the base footprint hits that, all new buildings must
+			**	land inside the box rather than sprawling further out.
+			*/
+			if (ok && cy_x >= 0) {
+				int dx = Cell_X(cell) - cy_x;  if (dx < 0) dx = -dx;
+				int dy = Cell_Y(cell) - cy_y;  if (dy < 0) dy = -dy;
+				if (dx > MAX_BASE_RADIUS_CELLS || dy > MAX_BASE_RADIUS_CELLS) {
+					ok = false;
+				}
+			}
 
 			/*
 			**	Another (adjacency) check is required for buildings.
@@ -7906,10 +12418,144 @@ CELL HouseClass::Find_Cell_In_Zone(TechnoClass const * techno, ZoneType zone) co
 			}
 
 			if (ok) {
-				int dist = Distance(Cell_Coord(cell), Cell_Coord(trycell));
-				if (bestval == -1 || dist < bestval) {
-					bestval = dist;
-					bestcell = cell;
+				if (perimeter) {
+					// Defenses now form a TIGHT RING around the CY at a
+					// target radius of ~6 cells. Score = how close the
+					// candidate cell is to that ideal ring. + spacing
+					// penalty against existing defenses.
+					COORDINATE anchor = Center;
+					BuildingClass * cy_for_ring = Find_Building(STRUCT_CONST);
+					if (cy_for_ring != NULL) anchor = cy_for_ring->Center_Coord();
+
+					int const TARGET_RADIUS = CELL_LEPTON_W * 6;
+					int dist_from_anchor = Distance(Cell_Coord(cell), anchor);
+					int ring_error = dist_from_anchor - TARGET_RADIUS;
+					if (ring_error < 0) ring_error = -ring_error;
+
+					int min_def_gap = 0x7FFFFFFF;
+					for (int bi = 0; bi < Buildings.Count(); bi++) {
+						BuildingClass const * eb = Buildings.Ptr(bi);
+						if (eb == NULL || eb->IsInLimbo || eb->Strength <= 0) continue;
+						if ((HouseClass *)eb->House != this) continue;
+						if (!(eb->Anti_Air() || eb->Anti_Armor() || eb->Anti_Infantry())) continue;
+						int d = Distance(Cell_Coord(cell), eb->Center_Coord());
+						if (d < min_def_gap) min_def_gap = d;
+					}
+					int const SPACING = CELL_LEPTON_W * 3;
+					int spacing_penalty = 0;
+					if (min_def_gap < SPACING) {
+						spacing_penalty = (SPACING - min_def_gap);
+					}
+					int score = ring_error + spacing_penalty;
+					if (bestval == -1 || score < bestval) {
+						bestval = score;
+						bestcell = cell;
+					}
+				} else if (aa_cluster) {
+					// Distance to the nearest valuable friendly building.
+					// Smaller == better. CY gets a 4x distance bonus so
+					// AA defenses overwhelmingly cluster around it
+					// instead of spreading thin across all assets.
+					int best_protect = -1;
+					for (int bi = 0; bi < Buildings.Count(); bi++) {
+						BuildingClass const * pb = Buildings.Ptr(bi);
+						if (pb == NULL || pb->IsInLimbo || pb->Strength <= 0) continue;
+						if ((HouseClass *)pb->House != this) continue;
+						StructType ps = *pb;
+						if (ps != STRUCT_CONST && ps != STRUCT_WEAP &&
+						    ps != STRUCT_REFINERY && ps != STRUCT_ADVANCED_TECH &&
+						    ps != STRUCT_SOVIET_TECH && ps != STRUCT_MSLO &&
+						    ps != STRUCT_CHRONOSPHERE && ps != STRUCT_IRON_CURTAIN &&
+						    ps != STRUCT_AIRSTRIP && ps != STRUCT_HELIPAD) continue;
+						int d = Distance(Cell_Coord(cell), pb->Center_Coord());
+						if (ps == STRUCT_CONST) d /= 4;   // CY is critical -- huge bonus
+						if (best_protect == -1 || d < best_protect) best_protect = d;
+					}
+					if (best_protect >= 0) {
+						if (bestval == -1 || best_protect < bestval) {
+							bestval = best_protect;
+							bestcell = cell;
+						}
+					}
+				} else if (refinery_to_ore) {
+					// Refinery: prefer cells with ore nearby (shorter
+					// harvest cycles). If no ore in range, fall back to
+					// COMPACT placement (closest to existing buildings)
+					// so we don't drop the refinery in a far corner of
+					// the map waiting for ore that doesn't exist.
+					int ore_dist = -1;
+					int cx = Cell_X(cell);
+					int cy = Cell_Y(cell);
+					for (int dy = -6; dy <= 6 && ore_dist == -1; dy++) {
+						for (int dx = -6; dx <= 6; dx++) {
+							CELL probe = XY_Cell(cx + dx, cy + dy);
+							if (!Map.In_Radar(probe)) continue;
+							if (Map[probe].Land_Type() == LAND_TIBERIUM) {
+								ore_dist = (dx * dx) + (dy * dy);
+								break;
+							}
+						}
+					}
+					// REFINERY SPACING: reject cells within 1 clear cell
+					// of an existing friendly building so harvesters /
+					// docking units have room to maneuver. Refineries
+					// were getting wedged tight against war factories
+					// and barracks, jamming the harvester-dock approach.
+					int min_neighbor_cells = 999;
+					for (int bi = 0; bi < Buildings.Count(); bi++) {
+						BuildingClass const * eb = Buildings.Ptr(bi);
+						if (eb == NULL || eb->IsInLimbo || eb->Strength <= 0) continue;
+						if ((HouseClass *)eb->House != this) continue;
+						CELL ecell = Coord_Cell(eb->Center_Coord());
+						int dx = Cell_X(cell) - Cell_X(ecell); if (dx < 0) dx = -dx;
+						int dy = Cell_Y(cell) - Cell_Y(ecell); if (dy < 0) dy = -dy;
+						int d = (dx > dy) ? dx : dy;   // Chebyshev distance
+						if (d < min_neighbor_cells) min_neighbor_cells = d;
+					}
+					// Building footprints are typically 2-3 cells. Require
+					// the refinery's pick-cell sits >= 4 cells from any
+					// other building's center (= ~1 empty cell between).
+					if (min_neighbor_cells < 4) continue;
+
+					int score;
+					if (ore_dist >= 0) {
+						score = ore_dist;          // ore-near scoring
+					} else {
+						// No ore -> fall back to compact (snap to base).
+						int compact = -1;
+						for (int bi = 0; bi < Buildings.Count(); bi++) {
+							BuildingClass const * eb = Buildings.Ptr(bi);
+							if (eb == NULL || eb->IsInLimbo || eb->Strength <= 0) continue;
+							if ((HouseClass *)eb->House != this) continue;
+							int d = Distance(Cell_Coord(cell), eb->Center_Coord());
+							if (compact == -1 || d < compact) compact = d;
+						}
+						score = (compact == -1) ? 1000 : (1000 + compact);
+					}
+					if (bestval == -1 || score < bestval) {
+						bestval = score;
+						bestcell = cell;
+					}
+				} else {
+					// Default (non-defense, non-AA, non-refinery): keep
+					// the base compact by preferring cells close to the
+					// nearest existing friendly building. Falls back to
+					// the random trycell if we have no buildings yet.
+					int compact_score = -1;
+					for (int bi = 0; bi < Buildings.Count(); bi++) {
+						BuildingClass const * eb = Buildings.Ptr(bi);
+						if (eb == NULL || eb->IsInLimbo || eb->Strength <= 0) continue;
+						if ((HouseClass *)eb->House != this) continue;
+						int d = Distance(Cell_Coord(cell), eb->Center_Coord());
+						if (compact_score == -1 || d < compact_score) compact_score = d;
+					}
+					if (compact_score == -1) {
+						compact_score = Distance(Cell_Coord(cell), Cell_Coord(trycell));
+					}
+					if (bestval == -1 || compact_score < bestval) {
+						bestval = compact_score;
+						bestcell = cell;
+					}
 				}
 			}
 		}

@@ -57,6 +57,8 @@
  * - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - */
 
 #include	"function.h"
+#include	"aiboost.h"
+#include	"llmadvisor.h"
 #include	"loaddlg.h"
 #ifdef WIN32
 #ifdef WINSOCK_IPX
@@ -3562,6 +3564,17 @@ static void Init_Bulk_Data(void)
 			TutorialText[index] = strdup(buffer);
 		}
 	}
+
+	/*
+	**	AI-Boost2-ported tunables from optional AIBOOST.INI.
+	*/
+	AIBoost_Init();
+
+	/*
+	**	Spin up the LLM strategic advisor (worker thread + WinHTTP session).
+	**	Cheap if Ollama isn't running — POSTs just fail and we log it.
+	*/
+	LLMAdvisor_Init();
 
 	/*
 	**	Perform one-time game system initializations.

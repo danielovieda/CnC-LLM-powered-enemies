@@ -241,6 +241,22 @@ class FootClass :	public TechnoClass
 		enum {PATH_RETRY=10};
 		int TryTryAgain;		// Number of retry attempts remaining.
 
+		// Counts consecutive MOVE_MOVING_BLOCK results in Start_Of_Move.
+		// Reset on successful move; once it exceeds a threshold the
+		// cached path is invalidated so a fresh Find_Path is forced.
+		// Fixes "blocker disappeared but cached path still says go" loop.
+		int MovingBlockTries;
+
+		/*
+		**	Stuck-detection state (mod). LastSeenCoord is compared against
+		**	the current Coord on the periodic stuck tick; if they match
+		**	while the unit has a NavCom/TarCom, StuckSinceFrame holds and
+		**	HouseClass::Update_Stuck_Tracking eventually lists the unit
+		**	for LLM intervention. Public so HouseClass can touch directly.
+		*/
+		COORDINATE    LastSeenCoord;
+		unsigned long StuckSinceFrame;
+
 		/*
 		** If the object has recently attacked a base, then this timer will not
 		** have expired yet.  It is used so a building does not keep calling
@@ -382,7 +398,7 @@ class FootClass :	public TechnoClass
 		/*
 		** Some additional padding in case we need to add data to the class and maintain backwards compatibility for save/load
 		*/
-		unsigned char SaveLoadPadding[16];
+		unsigned char SaveLoadPadding[8];
 };
 
 #endif

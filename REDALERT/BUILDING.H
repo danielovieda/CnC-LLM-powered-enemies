@@ -176,6 +176,17 @@ class BuildingClass : public TechnoClass
 		BStateType BState;
 		BStateType QueueBState;
 
+		// Frame of the most recent successful harvester dock. Stamped in
+		// UnitClass::Mission_Unload when a harvester finishes dumping ore.
+		// Used by the harvester dock load-balancing logic.
+		int LastDockFrame;
+
+		// Primary-factory rotation (AI-Boost2). Only one factory of each
+		// production type per AI house has this set to true at a time; only
+		// that one is allowed to start production on the next tick. Default
+		// true so non-AI / non-factory buildings behave normally.
+		bool AIThisIsPrimaryFactory;
+
 		/*
 		** For multiplayer games, this keeps track of the last house to damage
 		** this building, so if it burns to death or otherwise gradually dies,
